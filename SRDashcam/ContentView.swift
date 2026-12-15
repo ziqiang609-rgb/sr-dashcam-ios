@@ -16,14 +16,14 @@ struct ContentView: View {
                     ZStack(alignment: .topLeading) {
                         SRView(detections: camera.detections)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("SR 实时感知").font(.headline)
+                            Text("SR 实时感知").font(.headline).foregroundColor(.white)
                             Text(statusLine)
-                                .font(.caption2).foregroundColor(.secondary)
+                                .font(.caption2).foregroundColor(.white.opacity(0.75))
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                         .padding(10)
                     }
-                    .frame(width: geo.size.width * 0.38)
+                    .frame(width: geo.size.width * 0.44)
 
                     // 右侧摄像头实景 + 检测框（+ 多摄画中画 / LiDAR 预览）
                     ZStack {
