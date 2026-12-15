@@ -1,6 +1,19 @@
 import Foundation
 import CoreGraphics
 
+/// 距离来源
+enum DistanceSource {
+    case lidar      // LiDAR sceneDepth 实测（约 6 米内）
+    case estimated  // 单目估算
+
+    var label: String {
+        switch self {
+        case .lidar: return "LiDAR实测"
+        case .estimated: return "估算"
+        }
+    }
+}
+
 /// 一次真实检测到的目标（来自摄像头 + YOLOv8n，无任何模拟数据）
 struct Detection: Identifiable {
     let id = UUID()
@@ -9,8 +22,9 @@ struct Detection: Identifiable {
     let confidence: Float
     /// 归一化检测框（相对摄像头画面，左上原点，0...1）
     let box: CGRect
-    /// 估算距离（米，单摄像头估算，仅供参考）
-    let distance: Double
+    /// 距离（米）；LiDAR 模式且在有效范围内为实测，否则单目估算
+    var distance: Double
+    var distanceSource: DistanceSource = .estimated
     /// 相对本车的方位角（弧度，负=左，正=右）
     let azimuth: Double
 

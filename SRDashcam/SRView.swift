@@ -44,7 +44,9 @@ struct SRView: View {
                         : det.threat == .warn ? .yellow : .cyan
                     ctx.fill(Path(roundedRect: rect, cornerRadius: 5),
                              with: .color(color.opacity(0.85)))
-                    ctx.draw(Text("\(det.label) \(Int(det.distance))m")
+                    ctx.draw(Text(det.distanceSource == .lidar
+                                  ? "\(det.label) \(String(format: "%.1f", det.distance))m·LiDAR"
+                                  : "\(det.label) \(Int(det.distance))m·估算")
                                 .font(.system(size: 10, weight: .semibold))
                                 .foregroundColor(.white),
                              at: CGPoint(x: cx, y: cy - h / 2 - 10))

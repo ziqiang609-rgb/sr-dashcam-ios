@@ -1,16 +1,24 @@
 import SwiftUI
 import AVFoundation
 
-/// 摄像头实景预览 + 检测框叠加
+/// 摄像头实景预览。
+/// 单摄模式直接绑定 session；多摄模式用指定 input port 建连接，
+/// 两路预览各绑一颗摄像头（广角/超广角）。
 struct CameraPreview: UIViewRepresentable {
     let session: AVCaptureSession
+    /// 多摄模式下预先建好连接的预览层；nil 表示单摄自动连接
+    var previewLayer: AVCaptureVideoPreviewLayer?
 
     func makeUIView(context: Context) -> PreviewView {
         let view = PreviewView()
-        view.previewLayer.session = session
-        view.previewLayer.videoGravity = .resizeAspectFill
-        if let connection = view.previewLayer.connection {
-            connection.videoOrientation = .landscapeRight
+        if let previewLayer {
+            view.replacePreviewLayer(with: previewLayer)
+        } else {
+            view.previewLayer.videoGravity = .resizeAspectFill
+            view.previewLayer.session = session
+            if let connection = view.previewLayer.connection {
+                connection.videoOrientation = .landscapeRight
+            }
         }
         return view
     }
@@ -18,8 +26,26 @@ struct CameraPreview: UIViewRepresentable {
     func updateUIView(_ uiView: PreviewView, context: Context) {}
 
     final class PreviewView: UIView {
-        override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
-        var previewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
+        private var _previewLayer: AVCaptureVideoPreviewLayer?
+
+        var previewLayer: AVCaptureVideoPreviewLayer {
+            if let _previewLayer { return _previewLayer }
+            let layer = AVCaptureVideoPreviewLayer()
+            replacePreviewLayer(with: layer)
+            return layer
+        }
+
+        func replacePreviewLayer(with newLayer: AVCaptureVideoPreviewLayer) {
+            _previewLayer?.removeFromSuperlayer()
+            _previewLayer = newLayer
+            newLayer.frame = bounds
+            layer.addSublayer(newLayer)
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            _previewLayer?.frame = bounds
+        }
     }
 }
 
@@ -49,7 +75,7 @@ struct DetectionOverlay: View {
                         .stroke(color(for: det), lineWidth: 2)
                         .frame(width: rect.width, height: rect.height)
                         .offset(x: rect.minX, y: rect.minY)
-                    Text("\(det.label) \(Int(det.confidence * 100))% · \(Int(det.distance))m")
+                    Text("\(det.label) \(Int(det.confidence * 100))% · \(distanceText(det))")
                         .font(.caption2.bold())
                         .padding(.horizontal, 4).padding(.vertical, 2)
                         .background(color(for: det))
@@ -60,6 +86,15 @@ struct DetectionOverlay: View {
             }
         }
         .allowsHitTesting(false)
+    }
+
+    private func distanceText(_ det: Detection) -> String {
+        switch det.distanceSource {
+        case .lidar:
+            return String(format: "%.1fm LiDAR", det.distance)
+        case .estimated:
+            return "\(Int(det.distance))m 估算"
+        }
     }
 
     private func color(for det: Detection) -> Color {

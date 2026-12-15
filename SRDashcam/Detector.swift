@@ -21,6 +21,9 @@ final class Detector {
     /// 检测节流：约每 120ms 一次，避免拖慢录制
     var minInterval: TimeInterval = 0.12
     var confidenceThreshold: Float = 0.35
+    /// 当前主摄视场角（度）：广角约 70/55，超广角约 107/85，切换镜头时由 CameraManager 更新
+    var horizontalFOVDegrees: Double = 70
+    var verticalFOVDegrees: Double = 55
 
     var onDetections: (([Detection]) -> Void)?
     var onStateChange: ((State) -> Void)?
@@ -152,14 +155,14 @@ final class Detector {
         guard box.width > 0.005, box.height > 0.005,
               box.midX > -0.1, box.midX < 1.1, box.midY > -0.1, box.midY < 1.1,
               let label = TrafficClass.names[classId] else { return nil }
-        // 单目距离估算：假设垂直视场角约 55°
+        // 单目距离估算：按当前镜头垂直视场角
         let imgH = Double(currentImageSize.height)
-        let focalPx = (imgH / 2) / tan(27.5 * Double.pi / 180)
+        let focalPx = (imgH / 2) / tan(verticalFOVDegrees / 2 * Double.pi / 180)
         let boxHeightPx = max(Double(box.height) * imgH, 1)
         let realH = TrafficClass.realHeight[classId] ?? 1.5
         let distance = min(max(realH * focalPx / boxHeightPx, 2), 80)
-        // 方位角：假设水平视场角约 70°
-        let azimuth = (Double(box.midX) - 0.5) * 70.0 * Double.pi / 180
+        // 方位角：按当前镜头水平视场角
+        let azimuth = (Double(box.midX) - 0.5) * horizontalFOVDegrees * Double.pi / 180
         return Detection(classId: classId, label: label, confidence: confidence,
                          box: box, distance: distance, azimuth: azimuth)
     }

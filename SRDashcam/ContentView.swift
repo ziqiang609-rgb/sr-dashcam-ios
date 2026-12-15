@@ -1,9 +1,9 @@
 import SwiftUI
+import AVFoundation
 
 struct ContentView: View {
     @StateObject private var camera = CameraManager()
     @StateObject private var location = LocationManager()
-    @State private var detections: [Detection] = []
     @State private var detectorMessage: String? = "识别模型加载中…"
     @State private var showClips = false
     @Environment(\.scenePhase) private var scenePhase
@@ -14,46 +14,23 @@ struct ContentView: View {
                 HStack(spacing: 0) {
                     // 左侧 SR 俯视图（真实检测）
                     ZStack(alignment: .topLeading) {
-                        SRView(detections: detections)
+                        SRView(detections: camera.detections)
                         VStack(alignment: .leading, spacing: 2) {
                             Text("SR 实时感知").font(.headline)
-                            Text(detectorMessage ?? "单摄像头感知 · 距离为估算，不能替代驾驶判断")
+                            Text(statusLine)
                                 .font(.caption2).foregroundColor(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                         .padding(10)
                     }
                     .frame(width: geo.size.width * 0.38)
 
-                    // 右侧摄像头实景 + 检测框
+                    // 右侧摄像头实景 + 检测框（+ 多摄画中画 / LiDAR 预览）
                     ZStack {
                         Color.black
-                        if camera.isRunning {
-                            CameraPreview(session: camera.session)
-                            DetectionOverlay(detections: detections)
-                        } else {
-                            VStack(spacing: 8) {
-                                Image(systemName: "video.slash").font(.largeTitle)
-                                Text(camera.cameraError ?? "摄像头启动中…")
-                                    .font(.subheadline).multilineTextAlignment(.center)
-                            }
-                            .foregroundColor(.secondary).padding()
-                        }
-                        // 车速
-                        VStack {
-                            Spacer()
-                            HStack {
-                                Spacer()
-                                VStack(spacing: 0) {
-                                    Text(location.speedKmh.map { String(format: "%.0f", $0) } ?? "--")
-                                        .font(.system(size: 44, weight: .bold, design: .rounded))
-                                    Text("km/h").font(.caption).foregroundColor(.secondary)
-                                }
-                                .padding(10)
-                                .background(.black.opacity(0.45))
-                                .cornerRadius(12)
-                                .padding(12)
-                            }
-                        }
+                        mainPreview
+                        DetectionOverlay(detections: camera.detections)
+                        speedBadge
                     }
                 }
 
@@ -64,7 +41,6 @@ struct ContentView: View {
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true  // 屏幕常亮
             camera.location = location
-            camera.detector.onDetections = { detections = $0 }
             camera.detector.onStateChange = { state in
                 switch state {
                 case .loading: detectorMessage = "识别模型加载中…"
@@ -82,6 +58,8 @@ struct ContentView: View {
         .onChange(of: scenePhase) { phase in
             if phase == .background {
                 camera.handleBackground()
+            } else if phase == .active {
+                camera.handleForeground()
             }
         }
         .sheet(isPresented: $showClips) {
@@ -100,8 +78,117 @@ struct ContentView: View {
         }
     }
 
+    private var statusLine: String {
+        if let detectorMessage { return detectorMessage }
+        if let modeMessage = camera.modeMessage { return modeMessage }
+        if camera.lidarEnabled {
+            return "LiDAR 实测（6m 内）· 更远为估算，不能替代驾驶判断"
+        }
+        if camera.multiCamEnabled {
+            return "多摄开启 · 主摄\(camera.activeLens.rawValue) · 距离为估算"
+        }
+        return "单摄像头感知 · 距离为估算，不能替代驾驶判断"
+    }
+
+    // MARK: - 预览区
+
+    @ViewBuilder
+    private var mainPreview: some View {
+        if camera.lidarEnabled {
+            if let image = camera.lidar.previewImage {
+                Image(uiImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .clipped()
+            } else {
+                placeholder(camera.lidar.statusMessage ?? "LiDAR 启动中…")
+            }
+        } else if camera.isRunning {
+            if camera.multiCamEnabled {
+                multiCamPreview
+            } else {
+                CameraPreview(session: camera.session)
+                    .id("single-\(camera.sessionGeneration)")
+            }
+        } else {
+            placeholder(camera.cameraError ?? "摄像头启动中…")
+        }
+    }
+
+
+    /// 多摄双路预览：主摄全屏、第二路画中画，点画中画交换。
+    /// 两路预览视图身份稳定，只改 frame/层级，不重复建连接。
+    private var multiCamPreview: some View {
+        GeometryReader { geo in
+            let pipSize = CGSize(width: 200, height: 112)
+            let pipOrigin = CGPoint(x: 12, y: 12)
+            ZStack(alignment: .topLeading) {
+                CameraPreview(session: camera.session, previewLayer: camera.widePreviewLayer)
+                    .id("wide-\(camera.sessionGeneration)")
+                    .frame(width: camera.activeLens == .wide ? geo.size.width : pipSize.width,
+                           height: camera.activeLens == .wide ? geo.size.height : pipSize.height)
+                    .offset(x: camera.activeLens == .wide ? 0 : pipOrigin.x,
+                            y: camera.activeLens == .wide ? 0 : pipOrigin.y)
+                    .zIndex(camera.activeLens == .wide ? 0 : 1)
+                CameraPreview(session: camera.session, previewLayer: camera.ultraWidePreviewLayer)
+                    .id("ultra-\(camera.sessionGeneration)")
+                    .frame(width: camera.activeLens == .ultraWide ? geo.size.width : pipSize.width,
+                           height: camera.activeLens == .ultraWide ? geo.size.height : pipSize.height)
+                    .offset(x: camera.activeLens == .ultraWide ? 0 : pipOrigin.x,
+                            y: camera.activeLens == .ultraWide ? 0 : pipOrigin.y)
+                    .zIndex(camera.activeLens == .ultraWide ? 0 : 1)
+                // 画中画边框 + 标签 + 点按切换
+                ZStack(alignment: .bottomLeading) {
+                    Color.clear
+                    Text(camera.activeLens == .wide ? "超广角 · 点按切换主摄" : "广角 · 点按切换主摄")
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 6).padding(.vertical, 3)
+                        .background(.black.opacity(0.55))
+                        .cornerRadius(4)
+                        .padding(6)
+                }
+                .frame(width: pipSize.width, height: pipSize.height)
+                .overlay(RoundedRectangle(cornerRadius: 10)
+                    .stroke(.white.opacity(0.5), lineWidth: 1))
+                .offset(x: pipOrigin.x, y: pipOrigin.y)
+                .zIndex(2)
+                .contentShape(Rectangle())
+                .onTapGesture { camera.swapActiveLens() }
+            }
+        }
+    }
+
+    private var speedBadge: some View {
+        VStack {
+            Spacer()
+            HStack {
+                Spacer()
+                VStack(spacing: 0) {
+                    Text(location.speedKmh.map { String(format: "%.0f", $0) } ?? "--")
+                        .font(.system(size: 44, weight: .bold, design: .rounded))
+                    Text("km/h").font(.caption).foregroundColor(.secondary)
+                }
+                .padding(10)
+                .background(.black.opacity(0.45))
+                .cornerRadius(12)
+                .padding(12)
+            }
+        }
+    }
+
+    private func placeholder(_ text: String) -> some View {
+        VStack(spacing: 8) {
+            Image(systemName: "video.slash").font(.largeTitle)
+            Text(text)
+                .font(.subheadline).multilineTextAlignment(.center)
+        }
+        .foregroundColor(.secondary).padding()
+    }
+
+    // MARK: - 底部控制栏
+
     private var bottomBar: some View {
-        HStack(spacing: 16) {
+        HStack(spacing: 14) {
             // 录制按钮
             Button {
                 camera.toggleRecording()
@@ -141,12 +228,29 @@ struct ContentView: View {
                 Text("3分钟").tag(3)
             }
             .pickerStyle(.segmented)
-            .frame(width: 210)
+            .frame(width: 190)
+
+            // LiDAR 开关
+            modeToggle(
+                title: camera.lidarSupported ? "LiDAR" : "LiDAR 不支持",
+                systemImage: "dot.radiowaves.left.and.right",
+                isOn: camera.lidarEnabled,
+                enabled: camera.lidarSupported
+            ) {
+                camera.setLiDAREnabled(!camera.lidarEnabled)
+            }
+
+            // 多摄开关
+            modeToggle(
+                title: camera.multiCamSupported ? "多摄" : "多摄不支持",
+                systemImage: "camera.on.rectangle",
+                isOn: camera.multiCamEnabled,
+                enabled: camera.multiCamSupported
+            ) {
+                camera.setMultiCamEnabled(!camera.multiCamEnabled)
+            }
 
             Spacer()
-
-            Text("保留最近 \(camera.keepUnlocked) 段未锁定")
-                .font(.caption).foregroundColor(.secondary)
 
             Button {
                 showClips = true
@@ -161,6 +265,21 @@ struct ContentView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
         .background(Color(red: 0.07, green: 0.08, blue: 0.11))
+    }
+
+    private func modeToggle(title: String, systemImage: String,
+                            isOn: Bool, enabled: Bool,
+                            action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: systemImage)
+                .font(.subheadline.bold())
+                .padding(.horizontal, 12).padding(.vertical, 10)
+                .background(isOn ? Color.cyan.opacity(0.35) : Color.white.opacity(0.12))
+                .cornerRadius(24)
+        }
+        .foregroundColor(isOn ? .cyan : .white)
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.35)
     }
 
     private func formatTime(_ seconds: Double) -> String {
