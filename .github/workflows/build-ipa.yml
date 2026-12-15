@@ -1,0 +1,81 @@
+name: Build unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download YOLOv8n CoreML model
+        run: |
+          set -e
+          URLS=(
+            "https://huggingface.co/hugging-mac/yolov8-coreml/resolve/main/yolov8n.mlpackage.zip"
+            "https://huggingface.co/hugging-mac/yolov8-coreml/resolve/main/yolov8n.mlpackage.zip?download=true"
+          )
+          ok=""
+          for url in "${URLS[@]}"; do
+            echo "Trying $url"
+            if curl -fL --retry 3 --connect-timeout 20 -o yolov8n.mlpackage.zip "$url"; then
+              ok=1
+              break
+            fi
+          done
+          if [ -z "$ok" ]; then
+            echo "::error::无法下载 YOLOv8n CoreML 模型（所有地址均失败）。请检查网络或更新 workflow 中的模型下载地址。"
+            exit 1
+          fi
+          rm -rf model-tmp SRDashcam/yolov8n.mlpackage
+          mkdir model-tmp
+          unzip -q yolov8n.mlpackage.zip -d model-tmp
+          FOUND=$(find model-tmp -maxdepth 3 -name "yolov8n.mlpackage" -type d | head -1)
+          if [ -z "$FOUND" ]; then
+            echo "::error::下载的压缩包里没有 yolov8n.mlpackage，内容如下："
+            find model-tmp -maxdepth 3
+            exit 1
+          fi
+          cp -R "$FOUND" SRDashcam/yolov8n.mlpackage
+          ls -lh SRDashcam/yolov8n.mlpackage
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build without code signing
+        run: |
+          xcodebuild \
+            -project SRDashcam.xcodeproj \
+            -scheme SRDashcam \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build
+
+      - name: Package unsigned IPA
+        run: |
+          APP_PATH="build/Build/Products/Release-iphoneos/SRDashcam.app"
+          test -d "$APP_PATH"
+          ls "$APP_PATH" | grep -i yolov8n || echo "::warning::app 包内未发现 yolov8n 模型，识别功能将不可用"
+          rm -rf Payload SRDashcam-unsigned.ipa
+          mkdir Payload
+          cp -R "$APP_PATH" Payload/
+          zip -r SRDashcam-unsigned.ipa Payload
+          ls -lh SRDashcam-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SRDashcam-unsigned-ipa
+          path: SRDashcam-unsigned.ipa
+          if-no-files-found: error
