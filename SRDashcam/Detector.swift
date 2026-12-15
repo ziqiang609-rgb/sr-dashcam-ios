@@ -3,17 +3,55 @@ import Vision
 import CoreML
 import CoreVideo
 
-/// YOLOv8n CoreML 实时检测器。
+/// 可切换的识别模型（均为 YOLOv8 CoreML，640 输入、原始输出，解码逻辑共用）。
+/// n 最快、s 更准更慢、m 最准最慢，可在界面底部切换对比。
+enum DetectionModel: String, CaseIterable, Identifiable {
+    case yolov8n
+    case yolov8s
+    case yolov8m
+
+    var id: String { rawValue }
+    /// app 包内模型资源名（.mlmodelc / .mlpackage）
+    var resourceName: String { rawValue }
+    var displayName: String {
+        switch self {
+        case .yolov8n: return "YOLOv8n"
+        case .yolov8s: return "YOLOv8s"
+        case .yolov8m: return "YOLOv8m"
+        }
+    }
+    var note: String {
+        switch self {
+        case .yolov8n: return "最快"
+        case .yolov8s: return "更准"
+        case .yolov8m: return "最准·最慢"
+        }
+    }
+}
+
+/// YOLOv8 CoreML 实时检测器（n/s/m 可切换）。
 /// 模型为原始输出（predictions: [1, 84, 8400]），这里自己解码 + NMS；
 /// 若模型带 NMS 管线（VNRecognizedObjectObservation）也兼容。
 final class Detector {
     enum State {
-        case loading
-        case ready
-        case failed(String)
+        case loading(DetectionModel)
+        case ready(DetectionModel)
+        case failed(DetectionModel, String)
     }
 
-    private(set) var state: State = .loading
+    /// UserDefaults 记忆上次选择的模型
+    private static let defaultsKey = "detector.selectedModel"
+    static func savedModel() -> DetectionModel {
+        if let raw = UserDefaults.standard.string(forKey: defaultsKey),
+           let model = DetectionModel(rawValue: raw) {
+            return model
+        }
+        return .yolov8n
+    }
+
+    private(set) var state: State = .loading(savedModel())
+    /// 当前生效（或正在加载）的模型
+    private(set) var currentModel: DetectionModel = savedModel()
     private var request: VNCoreMLRequest?
     private let queue = DispatchQueue(label: "detector.queue", qos: .userInitiated)
     private var busy = false
@@ -48,41 +86,58 @@ final class Detector {
 
     var onDetections: (([Detection]) -> Void)?
     var onStateChange: ((State) -> Void)?
+    /// 每帧推理统计：当前模型、推理耗时（毫秒）、本帧检出数（过滤后显示数）
+    var onStats: ((DetectionModel, Double, Int) -> Void)?
+    /// 本帧推理开始时间（handle 回调在 perform 内触发，据此算含解码的耗时）
+    private var inferenceStart = Date()
 
+    /// 启动时加载上次选择的模型
     func load() {
+        switchModel(Self.savedModel())
+    }
+
+    /// 切换识别模型：新模型在检测队列上加载成功后才替换旧请求，
+    /// 加载期间旧模型继续工作（帧会短暂排队，过期帧直接丢弃）；
+    /// 加载失败保留旧模型并上报。选择写入 UserDefaults 记忆。
+    func switchModel(_ model: DetectionModel) {
+        state = .loading(model)
+        DispatchQueue.main.async { [weak self] in self?.onStateChange?(.loading(model)) }
         queue.async { [weak self] in
             guard let self else { return }
             do {
-                let model = try Self.loadModel()
-                let vnModel = try VNCoreMLModel(for: model)
+                let mlModel = try Self.loadModel(named: model.resourceName)
+                let vnModel = try VNCoreMLModel(for: mlModel)
                 let req = VNCoreMLRequest(model: vnModel) { [weak self] request, _ in
                     self?.handle(results: request.results)
                 }
                 req.imageCropAndScaleOption = .scaleFit
                 self.request = req
-                self.state = .ready
-                DispatchQueue.main.async { self.onStateChange?(.ready) }
+                self.currentModel = model
+                UserDefaults.standard.set(model.rawValue, forKey: Self.defaultsKey)
+                self.tracks.removeAll()  // 换模型后跟踪重新确认，避免旧框残留
+                self.state = .ready(model)
+                DispatchQueue.main.async { self.onStateChange?(.ready(model)) }
             } catch {
-                let msg = "识别模型加载失败：\(error.localizedDescription)。行车记录仍可正常使用。"
-                self.state = .failed(msg)
-                DispatchQueue.main.async { self.onStateChange?(.failed(msg)) }
+                let msg = "\(model.displayName) 加载失败：\(error.localizedDescription)。仍用原模型，行车记录不受影响。"
+                self.state = .failed(model, msg)
+                DispatchQueue.main.async { self.onStateChange?(.failed(model, msg)) }
             }
         }
     }
 
-    private static func loadModel() throws -> MLModel {
+    private static func loadModel(named name: String) throws -> MLModel {
         let config = MLModelConfiguration()
         config.computeUnits = .all
         // Xcode 构建时 .mlpackage 会被编译为 .mlmodelc 放入 app 包
-        if let url = Bundle.main.url(forResource: "yolov8n", withExtension: "mlmodelc") {
+        if let url = Bundle.main.url(forResource: name, withExtension: "mlmodelc") {
             return try MLModel(contentsOf: url, configuration: config)
         }
-        if let url = Bundle.main.url(forResource: "yolov8n", withExtension: "mlpackage") {
+        if let url = Bundle.main.url(forResource: name, withExtension: "mlpackage") {
             let compiled = try MLModel.compileModel(at: url)
             return try MLModel(contentsOf: compiled, configuration: config)
         }
         throw NSError(domain: "Detector", code: 1,
-                      userInfo: [NSLocalizedDescriptionKey: "app 包内没有 yolov8n 模型文件"])
+                      userInfo: [NSLocalizedDescriptionKey: "app 包内没有 \(name) 模型文件"])
     }
 
     /// 喂一帧摄像头画面（BGRA pixel buffer，横屏）
@@ -90,12 +145,15 @@ final class Detector {
         let now = Date()
         guard now.timeIntervalSince(lastRun) >= minInterval else { return }
         queue.async { [weak self] in
-            guard let self, !self.busy, let request = self.request else { return }
+            // 切换模型加载期间帧会排队，过期帧直接丢，避免用旧画面推理
+            guard let self, !self.busy, let request = self.request,
+                  Date().timeIntervalSince(now) < 0.35 else { return }
             self.busy = true
             self.lastRun = Date()
             self.currentImageSize = CGSize(width: CVPixelBufferGetWidth(pixelBuffer),
                                            height: CVPixelBufferGetHeight(pixelBuffer))
             let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
+            self.inferenceStart = Date()
             try? handler.perform([request])
             self.busy = false
         }
@@ -121,7 +179,12 @@ final class Detector {
             detections = decodeRaw(array)
         }
         let filtered = stabilize(nms(detections))
-        DispatchQueue.main.async { [weak self] in self?.onDetections?(filtered) }
+        let model = currentModel
+        let ms = Date().timeIntervalSince(inferenceStart) * 1000
+        DispatchQueue.main.async { [weak self] in
+            self?.onDetections?(filtered)
+            self?.onStats?(model, ms, filtered.count)
+        }
     }
 
     /// 解码 YOLOv8 原始输出 [1, 84, 8400]（或转置 [1, 8400, 84]）

@@ -5,6 +5,11 @@ struct ContentView: View {
     @StateObject private var camera = CameraManager()
     @StateObject private var location = LocationManager()
     @State private var detectorMessage: String? = "识别模型加载中…"
+    /// 当前选择的识别模型（与 Detector 的 UserDefaults 记忆一致）
+    @State private var selectedModel: DetectionModel = Detector.savedModel()
+    /// 最近一帧推理耗时（毫秒）与检出数，供模型对比
+    @State private var inferenceMs: Double = 0
+    @State private var detectionCount: Int = 0
     @State private var showClips = false
     @Environment(\.scenePhase) private var scenePhase
 
@@ -20,6 +25,8 @@ struct ContentView: View {
                             Text(statusLine)
                                 .font(.caption2).foregroundColor(.white.opacity(0.75))
                                 .fixedSize(horizontal: false, vertical: true)
+                            Text("\(selectedModel.displayName) · \(String(format: "%.0f", inferenceMs))ms · 检出 \(detectionCount)")
+                                .font(.caption2.bold()).foregroundColor(.cyan.opacity(0.9))
                         }
                         .padding(10)
                     }
@@ -43,10 +50,20 @@ struct ContentView: View {
             camera.location = location
             camera.detector.onStateChange = { state in
                 switch state {
-                case .loading: detectorMessage = "识别模型加载中…"
-                case .ready: detectorMessage = nil
-                case .failed(let msg): detectorMessage = msg
+                case .loading(let model):
+                    selectedModel = model
+                    detectorMessage = "\(model.displayName) 加载中…"
+                case .ready(let model):
+                    selectedModel = model
+                    detectorMessage = nil
+                case .failed(_, let msg):
+                    selectedModel = camera.detector.currentModel  // 加载失败回退原模型
+                    detectorMessage = msg
                 }
+            }
+            camera.detector.onStats = { _, ms, count in
+                inferenceMs = ms
+                detectionCount = count
             }
             camera.detector.load()
             camera.start()
@@ -249,6 +266,30 @@ struct ContentView: View {
             ) {
                 camera.setMultiCamEnabled(!camera.multiCamEnabled)
             }
+
+            // 识别模型切换（n 快 / s 更准 / m 最准最慢，即时生效并记忆）
+            Menu {
+                ForEach(DetectionModel.allCases) { model in
+                    Button {
+                        selectedModel = model
+                        camera.detector.switchModel(model)
+                    } label: {
+                        if model == selectedModel {
+                            Label("\(model.displayName) · \(model.note)", systemImage: "checkmark")
+                        } else {
+                            Text("\(model.displayName) · \(model.note)")
+                        }
+                    }
+                }
+            } label: {
+                Label("模型 \(selectedModel.displayName.replacingOccurrences(of: "YOLOv8", with: ""))",
+                      systemImage: "brain")
+                    .font(.subheadline.bold())
+                    .padding(.horizontal, 12).padding(.vertical, 10)
+                    .background(Color.white.opacity(0.12))
+                    .cornerRadius(24)
+            }
+            .foregroundColor(.white)
 
             Spacer()
 
