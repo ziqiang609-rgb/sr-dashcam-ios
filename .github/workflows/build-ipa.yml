@@ -12,36 +12,36 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Download YOLOv8n CoreML model
+      - name: Download YOLOv8 CoreML models (n/s/m)
         run: |
           set -e
-          URLS=(
-            "https://huggingface.co/hugging-mac/yolov8-coreml/resolve/main/yolov8n.mlpackage.zip"
-            "https://huggingface.co/hugging-mac/yolov8-coreml/resolve/main/yolov8n.mlpackage.zip?download=true"
-          )
-          ok=""
-          for url in "${URLS[@]}"; do
-            echo "Trying $url"
-            if curl -fL --retry 3 --connect-timeout 20 -o yolov8n.mlpackage.zip "$url"; then
-              ok=1
-              break
+          for MODEL in yolov8n yolov8s yolov8m; do
+            ok=""
+            for url in \
+              "https://huggingface.co/hugging-mac/yolov8-coreml/resolve/main/$MODEL.mlpackage.zip" \
+              "https://huggingface.co/hugging-mac/yolov8-coreml/resolve/main/$MODEL.mlpackage.zip?download=true"; do
+              echo "Trying $url"
+              if curl -fL --retry 3 --connect-timeout 20 -o "$MODEL.mlpackage.zip" "$url"; then
+                ok=1
+                break
+              fi
+            done
+            if [ -z "$ok" ]; then
+              echo "::error::无法下载 $MODEL CoreML 模型（所有地址均失败）。请检查网络或更新 workflow 中的模型下载地址。"
+              exit 1
             fi
+            rm -rf model-tmp "SRDashcam/$MODEL.mlpackage"
+            mkdir model-tmp
+            unzip -q "$MODEL.mlpackage.zip" -d model-tmp
+            FOUND=$(find model-tmp -maxdepth 3 -name "$MODEL.mlpackage" -type d | head -1)
+            if [ -z "$FOUND" ]; then
+              echo "::error::下载的压缩包里没有 $MODEL.mlpackage，内容如下："
+              find model-tmp -maxdepth 3
+              exit 1
+            fi
+            cp -R "$FOUND" "SRDashcam/$MODEL.mlpackage"
+            ls -lh "SRDashcam/$MODEL.mlpackage"
           done
-          if [ -z "$ok" ]; then
-            echo "::error::无法下载 YOLOv8n CoreML 模型（所有地址均失败）。请检查网络或更新 workflow 中的模型下载地址。"
-            exit 1
-          fi
-          rm -rf model-tmp SRDashcam/yolov8n.mlpackage
-          mkdir model-tmp
-          unzip -q yolov8n.mlpackage.zip -d model-tmp
-          FOUND=$(find model-tmp -maxdepth 3 -name "yolov8n.mlpackage" -type d | head -1)
-          if [ -z "$FOUND" ]; then
-            echo "::error::下载的压缩包里没有 yolov8n.mlpackage，内容如下："
-            find model-tmp -maxdepth 3
-            exit 1
-          fi
-          cp -R "$FOUND" SRDashcam/yolov8n.mlpackage
-          ls -lh SRDashcam/yolov8n.mlpackage
 
       - name: Install XcodeGen
         run: brew install xcodegen
@@ -66,7 +66,9 @@ jobs:
         run: |
           APP_PATH="build/Build/Products/Release-iphoneos/SRDashcam.app"
           test -d "$APP_PATH"
-          ls "$APP_PATH" | grep -i yolov8n || echo "::warning::app 包内未发现 yolov8n 模型，识别功能将不可用"
+          for MODEL in yolov8n yolov8s yolov8m; do
+            ls "$APP_PATH" | grep -i "$MODEL" || echo "::warning::app 包内未发现 $MODEL 模型，该模型将不可用"
+          done
           rm -rf Payload SRDashcam-unsigned.ipa
           mkdir Payload
           cp -R "$APP_PATH" Payload/
