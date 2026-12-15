@@ -12,6 +12,10 @@ targets:
     deploymentTarget: "16.0"
     sources:
       - SRDashcam
+    dependencies:
+      # LiDAR 深度测距（ARKit sceneDepth）；不支持 LiDAR 的设备运行时自动降级，
+      # 因此不声明 lidar 必需设备能力，非 Pro 机型也能安装
+      - sdk: ARKit.framework
     info:
       path: SRDashcam/Info.plist
       properties:
