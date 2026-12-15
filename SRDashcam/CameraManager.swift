@@ -307,8 +307,8 @@ final class CameraManager: NSObject, ObservableObject {
             }
             return configureSingleCam()
         }
-        multiSession.addInputWithNoConnection(wideInput)
-        multiSession.addInputWithNoConnection(ultraInput)
+        multiSession.addInputWithNoConnections(wideInput)
+        multiSession.addInputWithNoConnections(ultraInput)
 
         let wideOut = makeVideoOutput()
         let ultraOut = makeVideoOutput()
@@ -320,8 +320,8 @@ final class CameraManager: NSObject, ObservableObject {
             }
             return configureSingleCam()
         }
-        multiSession.addOutputWithNoConnection(wideOut)
-        multiSession.addOutputWithNoConnection(ultraOut)
+        multiSession.addOutputWithNoConnections(wideOut)
+        multiSession.addOutputWithNoConnections(ultraOut)
 
         guard let widePort = wideInput.ports.first(where: { $0.mediaType == .video }),
               let ultraPort = ultraInput.ports.first(where: { $0.mediaType == .video }) else {
