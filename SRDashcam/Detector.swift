@@ -20,7 +20,28 @@ final class Detector {
     private var lastRun = Date.distantPast
     /// 检测节流：约每 120ms 一次，避免拖慢录制
     var minInterval: TimeInterval = 0.12
-    var confidenceThreshold: Float = 0.35
+    /// 解码阶段的最低预筛阈值；最终按类别再过滤（见 threshold(forClass:)）
+    var confidenceThreshold: Float = 0.45
+
+    /// 按类别的置信度阈值：车辆类 ≥0.45，自行车/摩托/行人易误报故 ≥0.55
+    private func threshold(forClass classId: Int) -> Float {
+        switch classId {
+        case 2, 5, 7: return 0.45          // 汽车 / 公交 / 货车
+        case 0, 1, 3: return 0.55          // 行人 / 自行车 / 摩托
+        default: return 0.50               // 交通灯等
+        }
+    }
+
+    /// 简单跟踪：目标需连续约 3 帧稳定出现才对外显示，滤掉单帧误报
+    private struct Track {
+        var classId: Int
+        var box: CGRect
+        var hits: Int
+        var misses: Int
+        var last: Detection
+    }
+    private var tracks: [Track] = []
+    private let requiredHits = 3
     /// 当前主摄视场角（度）：广角约 70/55，超广角约 107/85，切换镜头时由 CameraManager 更新
     var horizontalFOVDegrees: Double = 70
     var verticalFOVDegrees: Double = 55
@@ -99,7 +120,7 @@ final class Detector {
                   let array = feature.featureValue.multiArrayValue {
             detections = decodeRaw(array)
         }
-        let filtered = nms(detections)
+        let filtered = stabilize(nms(detections))
         DispatchQueue.main.async { [weak self] in self?.onDetections?(filtered) }
     }
 
@@ -155,6 +176,35 @@ final class Detector {
         guard box.width > 0.005, box.height > 0.005,
               box.midX > -0.1, box.midX < 1.1, box.midY > -0.1, box.midY < 1.1,
               let label = TrafficClass.names[classId] else { return nil }
+
+        // 面积过滤：占画面 >55%，或宽/高 >92% 画面的框基本是误报
+        // （如车内朝前拍时整个画面被识别成一辆「自行车」）
+        let area = Double(box.width * box.height)
+        guard area <= 0.55, box.width <= 0.92, box.height <= 0.92 else { return nil }
+
+        // 边缘大框降权：贴边越多、面积越大，要求置信度越高
+        var required = threshold(forClass: classId)
+        let edgeTouches = [box.minX <= 0.02, box.maxX >= 0.98,
+                           box.minY <= 0.02, box.maxY >= 0.98].filter { $0 }.count
+        if edgeTouches >= 3 { required += 0.20 }
+        else if edgeTouches >= 2 && area > 0.30 { required += 0.15 }
+        else if edgeTouches >= 1 && area > 0.40 { required += 0.10 }
+        guard confidence >= required else { return nil }
+
+        // 宽高比合理性（按像素宽高比，归一化坐标需乘画面宽高比还原）
+        let imgAspect = Double(currentImageSize.width) / max(Double(currentImageSize.height), 1)
+        let aspect = Double(box.width) * imgAspect / Double(box.height)
+        let range: ClosedRange<Double>
+        switch classId {
+        case 0: range = 0.15...0.85        // 行人：竖长，不应过宽
+        case 1: range = 0.35...1.90        // 自行车
+        case 3: range = 0.35...1.80        // 摩托
+        case 2: range = 0.55...3.20        // 汽车：正后方约 1.1，侧面可达约 2.8
+        case 5, 7: range = 0.50...3.50     // 公交 / 货车
+        case 9: range = 0.20...1.20        // 交通灯
+        default: range = 0.10...4.00
+        }
+        guard range.contains(aspect) else { return nil }
         // 单目距离估算：按当前镜头垂直视场角
         let imgH = Double(currentImageSize.height)
         let focalPx = (imgH / 2) / tan(verticalFOVDegrees / 2 * Double.pi / 180)
@@ -165,6 +215,40 @@ final class Detector {
         let azimuth = (Double(box.midX) - 0.5) * horizontalFOVDegrees * Double.pi / 180
         return Detection(classId: classId, label: label, confidence: confidence,
                          box: box, distance: distance, azimuth: azimuth)
+    }
+
+    /// 多帧稳定过滤：与上一帧同类别且位置接近（IoU>0.3 或中心距<0.12）视为同一目标，
+    /// 连续命中约 3 帧才显示；短暂漏检 1 帧保留显示，连续漏检 2 帧以上移除。
+    private func stabilize(_ detections: [Detection]) -> [Detection] {
+        var matched = Set<Int>()
+        for det in detections {
+            var bestIdx: Int? = nil
+            var bestScore = 0.0
+            for (i, track) in tracks.enumerated() where track.classId == det.classId && !matched.contains(i) {
+                let overlap = iou(track.box, det.box)
+                let dx = Double(track.box.midX - det.box.midX)
+                let dy = Double(track.box.midY - det.box.midY)
+                let centerDist = (dx * dx + dy * dy).squareRoot()
+                let score = overlap > 0.3 ? overlap : (centerDist < 0.12 ? 0.3 - centerDist : 0)
+                if score > bestScore { bestScore = score; bestIdx = i }
+            }
+            if let i = bestIdx {
+                tracks[i].box = det.box
+                tracks[i].hits += 1
+                tracks[i].misses = 0
+                tracks[i].last = det
+                matched.insert(i)
+            } else {
+                tracks.append(Track(classId: det.classId, box: det.box, hits: 1, misses: 0, last: det))
+                matched.insert(tracks.count - 1)
+            }
+        }
+        for i in tracks.indices where !matched.contains(i) {
+            tracks[i].misses += 1
+            if tracks[i].misses >= 2 { tracks[i].hits = 0 }
+        }
+        tracks.removeAll { $0.misses >= 2 }
+        return tracks.filter { $0.hits >= requiredHits && $0.misses <= 1 }.map { $0.last }
     }
 
     private func nms(_ detections: [Detection]) -> [Detection] {
