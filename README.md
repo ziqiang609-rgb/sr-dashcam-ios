@@ -1,0 +1,58 @@
+# SR行车记录仪（iOS 原生，侧载自用）
+
+手机架在中控台上用的 SR 实时感知 + 行车记录仪。横屏车机中控风格：左侧 SR 俯视图，右侧后置摄像头实景，底部控制栏。
+
+## 功能
+
+- **SR 实时感知（无模拟数据）**：YOLOv8n CoreML 模型在手机本地实时识别汽车 / 货车 / 公交 / 摩托 / 自行车 / 行人 / 交通灯，摄像头画面画检测框（类别 + 置信度 + 估算距离），目标按方位/远近映射到左侧 SR 俯视图（车道参考线、10–50m 距离圈），本车道近距离目标变黄/红提醒。
+  - 这是单摄像头视觉感知，距离为估算值，**不能替代驾驶判断**，请勿依赖它做行车决策。
+- **行车记录**：循环分段录制（1/2/3 分钟可选，保留最近 6 段未锁定，超出自动覆盖最旧的）、紧急锁定当前片段、时间 + GPS 车速 + 坐标水印烧录进视频、片段列表回放 / 保存到相册 / 分享。
+- **GPS 车速**：真实定位速度，无定位显示 `--`。
+- **屏幕常亮**；切后台/锁屏自动停录保存，回前台弹窗提示中断并可一键重录。
+- 录制不含音频（避免占用麦克风权限）。
+- 模型加载失败时界面明确提示，行车记录功能不受影响。
+
+## 模型
+
+YOLOv8n CoreML 模型（`yolov8n.mlpackage`，约 6MB）**不提交进仓库**，由 GitHub Actions 构建时从公开地址下载并放入工程：
+
+- 主地址：https://huggingface.co/hugging-mac/yolov8-coreml/resolve/main/yolov8n.mlpackage.zip
+  （Ultralytics YOLOv8 的 CoreML 转换版，原始输出，app 内自行解码 + NMS）
+- 下载失败时 workflow 会报错并说明，不会产出缺模型的包蒙混过关。
+
+YOLOv8 遵循 Ultralytics 的 AGPL-3.0 许可，本工程仅供个人自用。
+
+## 出包（GitHub Actions）
+
+1. 把本工程推到自己的 GitHub 仓库 `main` 分支（或在 Actions 页手动 Run workflow）。
+2. workflow（macos-15）自动：下载模型 → XcodeGen 生成工程 → 无签名构建 → 打包 `SRDashcam-unsigned.ipa`。
+3. 在运行页 Artifacts 下载 `SRDashcam-unsigned-ipa`，解压得到 IPA。
+
+## 安装（AltStore，自己 Apple ID 签名）
+
+1. 电脑装 AltServer（altstore.io），手机装 AltStore，按官网指引完成配对。
+2. 把 IPA 传到手机，在 AltStore 的 My Apps 里点 `+` 选择 IPA，用自己的 Apple ID 签名安装。
+3. 免费 Apple ID 签名 **7 天过期**，AltStore 在同一 Wi-Fi 下会自动续签；免费账号最多同时装 3 个侧载 app。
+4. 备选：Sideloadly（电脑连接手机签名安装），同样 7 天续签。
+5. 首次打开允许摄像头、定位权限；横屏架在中控台上使用。
+
+## 本地 Mac 构建
+
+```bash
+brew install xcodegen
+# 先把 yolov8n.mlpackage 放到 SRDashcam/ 目录下
+xcodegen generate
+open SRDashcam.xcodeproj
+```
+
+在 Xcode 里选自己的 Personal Team 签名后真机运行（模拟器没有摄像头，感知/录制需真机验证）。
+
+## 工程结构
+
+- `SRDashcam/ContentView.swift` — 中控主界面（SR + 实景 + 控制栏）
+- `SRDashcam/SRView.swift` — SR 俯视图绘制
+- `SRDashcam/CameraManager.swift` — 摄像头会话、循环分段录制、水印烧录、片段管理
+- `SRDashcam/Detector.swift` — YOLOv8n 加载、原始输出解码、NMS、距离/方位估算
+- `SRDashcam/LocationManager.swift` — GPS 车速与水印文本
+- `SRDashcam/ClipsView.swift` — 片段列表、回放、存相册、分享
+- `project.yml` — XcodeGen 配置（iOS 16+，横屏，权限说明中文）

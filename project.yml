@@ -1,0 +1,49 @@
+name: SRDashcam
+options:
+  bundleIdPrefix: com.example
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+
+targets:
+  SRDashcam:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - SRDashcam
+    info:
+      path: SRDashcam/Info.plist
+      properties:
+        CFBundleDisplayName: "SR行车记录仪"
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        NSCameraUsageDescription: "需要使用后置摄像头进行实时路况识别和行车记录录制。"
+        NSLocationWhenInUseUsageDescription: "需要定位来显示真实车速，并把车速和坐标写入行车记录水印。"
+        NSPhotoLibraryAddUsageDescription: "需要把行车记录片段保存到你的相册。"
+        UIRequiresFullScreen: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.srdashcam
+        PRODUCT_NAME: SRDashcam
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        CODE_SIGN_STYLE: Automatic
+
+schemes:
+  SRDashcam:
+    build:
+      targets:
+        SRDashcam: all
+    run:
+      config: Debug
+    archive:
+      config: Release
