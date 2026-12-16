@@ -4,6 +4,7 @@ import AVFoundation
 struct ContentView: View {
     @StateObject private var camera = CameraManager()
     @StateObject private var location = LocationManager()
+    @StateObject private var collisionAlert = CollisionAlerter()
     @State private var detectorMessage: String? = "识别模型加载中…"
     /// 当前选择的识别模型（与 Detector 的 UserDefaults 记忆一致）
     @State private var selectedModel: DetectionModel = Detector.savedModel()
@@ -19,7 +20,9 @@ struct ContentView: View {
                 HStack(spacing: 0) {
                     // 左侧 SR 俯视图（真实检测）
                     ZStack(alignment: .topLeading) {
-                        SRView(detections: camera.detections)
+                        SRView(detections: camera.detections,
+                               speedKmh: location.speedKmh,
+                               alertLevel: collisionAlert.level)
                         VStack(alignment: .leading, spacing: 2) {
                             Text("SR 实时感知").font(.headline).foregroundColor(.white)
                             Text(statusLine)
@@ -27,6 +30,19 @@ struct ContentView: View {
                                 .fixedSize(horizontal: false, vertical: true)
                             Text("\(selectedModel.displayName) · \(String(format: "%.0f", inferenceMs))ms · 检出 \(detectionCount)")
                                 .font(.caption2.bold()).foregroundColor(.cyan.opacity(0.9))
+                            if collisionAlert.level != .none,
+                               let dist = collisionAlert.nearestDistance {
+                                Text(collisionAlert.level == .danger
+                                     ? "⚠️ 前车过近 \(String(format: "%.1f", dist))m\(collisionAlert.nearestIsLiDAR ? "·LiDAR" : "·估算")"
+                                     : "前车偏近 \(String(format: "%.1f", dist))m\(collisionAlert.nearestIsLiDAR ? "·LiDAR" : "·估算")")
+                                    .font(.subheadline.bold())
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 8).padding(.vertical, 4)
+                                    .background(collisionAlert.level == .danger
+                                                ? Color.red.opacity(0.85)
+                                                : Color.orange.opacity(0.85))
+                                    .cornerRadius(8)
+                            }
                         }
                         .padding(10)
                     }
@@ -71,6 +87,13 @@ struct ContentView: View {
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
+        }
+        // 前车过近预警：每帧检测 + 车速变化都重新评估（立即响应）
+        .onReceive(camera.$detections) { detections in
+            collisionAlert.evaluate(detections: detections, speedKmh: location.speedKmh)
+        }
+        .onReceive(location.$speedKmh) { speed in
+            collisionAlert.evaluate(detections: camera.detections, speedKmh: speed)
         }
         .onChange(of: scenePhase) { phase in
             if phase == .background {
@@ -245,7 +268,7 @@ struct ContentView: View {
                 Text("3分钟").tag(3)
             }
             .pickerStyle(.segmented)
-            .frame(width: 190)
+            .frame(width: 170)
 
             // LiDAR 开关
             modeToggle(
@@ -290,6 +313,16 @@ struct ContentView: View {
                     .cornerRadius(24)
             }
             .foregroundColor(.white)
+
+            // 前车过近提示音开关（默认开，记忆选择）
+            modeToggle(
+                title: "提示音",
+                systemImage: collisionAlert.soundEnabled ? "bell.fill" : "bell.slash.fill",
+                isOn: collisionAlert.soundEnabled,
+                enabled: true
+            ) {
+                collisionAlert.soundEnabled.toggle()
+            }
 
             Spacer()
 

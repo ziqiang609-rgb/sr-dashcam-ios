@@ -1,18 +1,34 @@
 import SwiftUI
+import Foundation
 
 /// SR 俯视图（小鹏 SR 风格）：深蓝地面 + 俯视轿车造型。
 /// 只画真实检测到的目标（LiDAR 实测/单目估算距离），无模拟车辆。
 struct SRView: View {
     let detections: [Detection]
+    /// GPS 车速（km/h），nil = 无定位（地面不滚动）
+    var speedKmh: Double? = nil
+    /// 前车过近预警等级（红级时 SR 红闪）
+    var alertLevel: CollisionAlertLevel = .none
     /// 显示范围（米，前方）
     var range: Double = 40
+
+    /// 地面已滚动距离（米），按真实车速积分；静止时不增长
+    @State private var scrollMeters: Double = 0
+    /// 动感时钟（秒），驱动自车浮动与红闪
+    @State private var clock: Double = 0
+    @State private var lastTick: Date?
+    private let ticker = Timer.publish(every: 1.0 / 30.0, on: .main, in: .common).autoconnect()
 
     var body: some View {
         GeometryReader { geo in
             let size = geo.size
-            // 本车位置：水平居中，垂直靠下
-            let ego = CGPoint(x: size.width / 2, y: size.height * 0.80)
             let pxPerMeter = (size.height * 0.76) / CGFloat(range)
+            // 自车动感：行驶中轻微上下浮动 + 横向微摆，幅度随车速增长，静止归零
+            let speedFactor = min(max((speedKmh ?? 0) / 40.0, 0), 1)
+            let bob = CGFloat(sin(clock * 7.0)) * 1.6 * CGFloat(speedFactor)
+            let sway = CGFloat(sin(clock * 2.3)) * 0.9 * CGFloat(speedFactor)
+            // 本车位置：水平居中，垂直靠下
+            let ego = CGPoint(x: size.width / 2 + sway, y: size.height * 0.80 + bob)
             Canvas { ctx, canvasSize in
                 drawGround(ctx: ctx, size: canvasSize, ego: ego, pxPerMeter: pxPerMeter)
                 drawLaneLines(ctx: ctx, size: canvasSize, ego: ego, pxPerMeter: pxPerMeter)
@@ -20,12 +36,42 @@ struct SRView: View {
                 for det in detections.sorted(by: { $0.distance > $1.distance }) {
                     drawDetection(ctx: ctx, det: det, ego: ego, pxPerMeter: pxPerMeter)
                 }
-                // 本车：黑色俯视轿车
+                // 本车：黑色俯视轿车（红级预警时带红光晕）
                 let egoW = max(1.9 * pxPerMeter, 40)
+                if alertLevel == .danger {
+                    let pulse = 0.35 + 0.30 * sin(clock * 10.0)
+                    drawThreatGlow(ctx: ctx, center: ego, width: egoW, length: egoW * 2.45,
+                                   color: Color.red.opacity(pulse))
+                }
                 drawCar(ctx: ctx, center: ego, width: egoW, length: egoW * 2.45,
                         body: Color(red: 0.08, green: 0.09, blue: 0.11),
                         glass: Color(red: 0.02, green: 0.03, blue: 0.05),
                         isEgo: true)
+                // 红级预警：SR 边缘红闪
+                if alertLevel == .danger {
+                    let alpha = 0.45 + 0.40 * sin(clock * 10.0)
+                    ctx.stroke(Path(CGRect(x: 3, y: 3,
+                                           width: canvasSize.width - 6,
+                                           height: canvasSize.height - 6)),
+                               with: .color(Color.red.opacity(alpha)), lineWidth: 6)
+                } else if alertLevel == .warn {
+                    ctx.stroke(Path(CGRect(x: 2, y: 2,
+                                           width: canvasSize.width - 4,
+                                           height: canvasSize.height - 4)),
+                               with: .color(Color(red: 1, green: 0.8, blue: 0.1).opacity(0.55)),
+                               lineWidth: 3)
+                }
+            }
+        }
+        .onReceive(ticker) { now in
+            defer { lastTick = now }
+            guard let last = lastTick else { return }
+            let dt = min(now.timeIntervalSince(last), 0.1)
+            guard dt > 0 else { return }
+            clock += dt
+            // 地面滚动速度 = 真实车速；无定位/静止不滚
+            if let speedKmh, speedKmh > 0.5 {
+                scrollMeters += speedKmh / 3.6 * dt
             }
         }
     }
@@ -41,15 +87,32 @@ struct SRView: View {
                               Color(red: 0.02, green: 0.08, blue: 0.42)]),
             center: CGPoint(x: ego.x, y: ego.y - size.height * 0.25),
             startRadius: 10, endRadius: max(size.width, size.height) * 0.95))
-        // 地面细微颗粒（确定性伪随机，避免每帧闪烁）
+        // 地面横向参考带（每 10 米一条，随车速向后滚动，营造行驶感）
+        let bandSpacing = 10.0 * Double(pxPerMeter)
+        if bandSpacing > 1 {
+            let offset = CGFloat(scrollMeters.truncatingRemainder(dividingBy: 10.0)) * pxPerMeter
+            var y = ego.y - CGFloat(range) * pxPerMeter + offset
+            while y < size.height {
+                if y > 0 {
+                    var band = Path()
+                    band.move(to: CGPoint(x: 0, y: y))
+                    band.addLine(to: CGPoint(x: size.width, y: y))
+                    ctx.stroke(band, with: .color(.white.opacity(0.05)), lineWidth: 6)
+                }
+                y += CGFloat(bandSpacing)
+            }
+        }
+        // 地面细微颗粒（确定性伪随机，随滚动下移并循环，避免每帧闪烁）
         var seed: UInt64 = 88172645463325252
+        let scrollPx = CGFloat(scrollMeters) * pxPerMeter
         for _ in 0..<90 {
             seed = seed &* 6364136223846793005 &+ 1442695040888963407
             let fx = CGFloat((seed >> 33) % 1000) / 1000
             seed = seed &* 6364136223846793005 &+ 1442695040888963407
             let fy = CGFloat((seed >> 33) % 1000) / 1000
             let r: CGFloat = 1.1
-            ctx.fill(Path(ellipseIn: CGRect(x: fx * size.width, y: fy * size.height,
+            let py = (fy * size.height + scrollPx).truncatingRemainder(dividingBy: size.height)
+            ctx.fill(Path(ellipseIn: CGRect(x: fx * size.width, y: py,
                                             width: r, height: r)),
                      with: .color(.white.opacity(0.16)))
         }
@@ -65,13 +128,31 @@ struct SRView: View {
     private func drawLaneLines(ctx: GraphicsContext, size: CGSize, ego: CGPoint, pxPerMeter: CGFloat) {
         let top = -10.0
         let bottom = size.height + 10
+        // 虚线相位随滚动距离推进（每周期 24pt），车动线动、车停线停
+        let dashPhase = -(CGFloat(scrollMeters) * pxPerMeter)
+            .truncatingRemainder(dividingBy: 24)
         func vline(_ metersX: Double, color: Color, width: CGFloat, dash: [CGFloat] = []) {
             let x = ego.x + CGFloat(metersX) * pxPerMeter
             var p = Path()
             p.move(to: CGPoint(x: x, y: top))
             p.addLine(to: CGPoint(x: x, y: bottom))
             ctx.stroke(p, with: .color(color),
-                       style: StrokeStyle(lineWidth: width, dash: dash))
+                       style: StrokeStyle(lineWidth: width, dash: dash, dashPhase: dashPhase))
+        }
+        // 实线上的流动刻度（每 6 米一小段亮痕），让实线也有速度感
+        func flowTicks(_ metersX: Double) {
+            let x = ego.x + CGFloat(metersX) * pxPerMeter
+            let spacing = 6.0 * Double(pxPerMeter)
+            guard spacing > 1 else { return }
+            let offset = CGFloat(scrollMeters.truncatingRemainder(dividingBy: 6.0)) * pxPerMeter
+            var y = ego.y - CGFloat(range) * pxPerMeter + offset
+            while y < size.height {
+                var tick = Path()
+                tick.move(to: CGPoint(x: x, y: y))
+                tick.addLine(to: CGPoint(x: x, y: y + 10))
+                ctx.stroke(tick, with: .color(.white.opacity(0.35)), lineWidth: 3.5)
+                y += CGFloat(spacing)
+            }
         }
         // 本车道两侧白色实线
         vline(-1.8, color: .white.opacity(0.85), width: 2.5)
@@ -83,6 +164,8 @@ struct SRView: View {
         vline(-3.75, color: yellow.opacity(0.95), width: 2.5)
         vline(-3.45, color: yellow.opacity(0.95), width: 2.5)
         vline(-7.2, color: .white.opacity(0.35), width: 2, dash: [14, 10])
+        flowTicks(-1.8)
+        flowTicks(1.8)
     }
 
     // MARK: - 检测目标
