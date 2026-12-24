@@ -28,6 +28,9 @@ final class CollisionAlerter: ObservableObject {
     @Published private(set) var nearestDistance: Double?
     /// 最近前车距离是否 LiDAR 实测
     @Published private(set) var nearestIsLiDAR = false
+    /// 前车速估算（km/h）：自车 GPS 车速 − 距离变化率（接近速度）。
+    /// 无本车道前车、无 GPS 车速或距离变化样本不足时为 nil，界面显示 --，不填充猜测值。
+    @Published private(set) var frontSpeedKmhEstimate: Double?
     /// 提示音开关（默认开，持久化）
     @Published var soundEnabled: Bool {
         didSet { UserDefaults.standard.set(soundEnabled, forKey: Self.soundKey) }
@@ -39,6 +42,9 @@ final class CollisionAlerter: ObservableObject {
     private var prevDistance: Double?
     private var prevTime: Date?
     private var closingSpeed: Double = 0 // m/s，平滑后的接近速度（正=在接近）
+    /// 已采信的距离变化样本数与最近样本时间（前车速估算的有效性门槛）
+    private var validClosingSamples = 0
+    private var lastClosingSampleAt: Date?
 
     // 蜂鸣节流状态
     private var lastBeepAt: Date = .distantPast
@@ -71,9 +77,12 @@ final class CollisionAlerter: ObservableObject {
             level = .none
             nearestDistance = nil
             nearestIsLiDAR = false
+            frontSpeedKmhEstimate = nil
             prevDistance = nil
             prevTime = nil
             closingSpeed = 0
+            validClosingSamples = 0
+            lastClosingSampleAt = nil
             lastBeepedLevel = .none
             lowSpeedBeepArmed = true
             return
@@ -88,15 +97,33 @@ final class CollisionAlerter: ObservableObject {
             let dt = now.timeIntervalSince(prevT)
             if dt > 0.03, dt < 1.0 {
                 let instant = (prev - dist) / dt
-                // 距离跳变过大（换目标/误检）不采信
+                // 距离跳变过大（换目标/误检）不采信，且旧接近速度作废、样本重新积累
                 if abs(instant) < 25 {
                     closingSpeed = closingSpeed * 0.6 + instant * 0.4
+                    validClosingSamples += 1
+                    lastClosingSampleAt = now
+                } else {
+                    closingSpeed = 0
+                    validClosingSamples = 0
+                    lastClosingSampleAt = nil
                 }
             }
         }
         prevDistance = dist
         prevTime = now
         let ttc: Double? = closingSpeed > 1.0 ? dist / closingSpeed : nil
+
+        // 前车速估算 = 自车速 − 接近速度。样本不足（<4 个采信样本）、样本过期
+        // 或无 GPS 车速时不估算（nil → 界面 --）；结果明显不合理同样不显示。
+        if let speedKmh, validClosingSamples >= 4,
+           let lastSample = lastClosingSampleAt,
+           now.timeIntervalSince(lastSample) < 1.5 {
+            let estimate = speedKmh - closingSpeed * 3.6
+            frontSpeedKmhEstimate = (estimate >= -5 && estimate <= speedKmh + 60)
+                ? max(estimate, 0) : nil
+        } else {
+            frontSpeedKmhEstimate = nil
+        }
 
         // 分级：车速时距与 TTC 取更严的一档
         let v = max(speedKmh ?? 0, 0) / 3.6 // m/s

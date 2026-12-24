@@ -1,18 +1,21 @@
 import SwiftUI
 import Foundation
 
-/// SR 俯视图（小鹏 SR 风格）：深蓝地面 + 俯视轿车造型。
-/// 只画真实检测到的目标（LiDAR 实测/单目估算距离），无模拟车辆。
+/// SR 感知视图（2.2，openpilot 风格竖屏）：浅色渐变背景 + 中间蓝色行驶轨迹带
+/// 向远处收窄，自车在轨迹带下部，真实检测到的目标按透视落点画在带上/带旁。
+///
+/// 只做感知显示，不控制车辆。只画真实检测到的目标（LiDAR 实测 / 单目估算距离），
+/// 没有目标时轨迹带上只有自车，不填充任何模拟车辆。
 struct SRView: View {
     let detections: [Detection]
-    /// GPS 车速（km/h），nil = 无定位（地面不滚动）
+    /// GPS 车速（km/h），nil = 无定位（轨迹带箭头/车道虚线不滚动）
     var speedKmh: Double? = nil
-    /// 前车过近预警等级（红级时 SR 红闪）
+    /// 前车过近预警等级（红级时边缘红闪）
     var alertLevel: CollisionAlertLevel = .none
-    /// 显示范围（米，前方）
-    var range: Double = 40
+    /// 透视显示的参考距离（米）；更远的目标贴近地平线显示
+    var range: Double = 50
 
-    /// 地面已滚动距离（米），按真实车速积分；静止时不增长
+    /// 已行驶滚动距离（米），按真实车速积分；静止/无定位时不增长
     @State private var scrollMeters: Double = 0
     /// 动感时钟（秒），驱动自车浮动与红闪
     @State private var clock: Double = 0
@@ -22,32 +25,34 @@ struct SRView: View {
     var body: some View {
         GeometryReader { geo in
             let size = geo.size
-            let pxPerMeter = (size.height * 0.76) / CGFloat(range)
-            // 自车动感：行驶中轻微上下浮动 + 横向微摆，幅度随车速增长，静止归零
+            // 地平线（消失点高度）与自车位置：竖屏下自车靠下、轨迹带向上收窄
+            let horizonY = size.height * 0.26
+            let egoY = size.height * 0.72
+            // 自车动感（2.1）：行驶中轻微上下浮动 + 横向微摆，幅度随车速增长，静止归零
             let speedFactor = min(max((speedKmh ?? 0) / 40.0, 0), 1)
             let bob = CGFloat(sin(clock * 7.0)) * 1.6 * CGFloat(speedFactor)
             let sway = CGFloat(sin(clock * 2.3)) * 0.9 * CGFloat(speedFactor)
-            // 本车位置：水平居中，垂直靠下
-            let ego = CGPoint(x: size.width / 2 + sway, y: size.height * 0.80 + bob)
+            let ego = CGPoint(x: size.width / 2 + sway, y: egoY + bob)
             Canvas { ctx, canvasSize in
-                drawGround(ctx: ctx, size: canvasSize, ego: ego, pxPerMeter: pxPerMeter)
-                drawLaneLines(ctx: ctx, size: canvasSize, ego: ego, pxPerMeter: pxPerMeter)
+                drawBackground(ctx: ctx, size: canvasSize)
+                drawRoadAndPath(ctx: ctx, size: canvasSize, horizonY: horizonY, egoY: egoY)
                 // 真实检测目标（远的先画，近的压在上面）
                 for det in detections.sorted(by: { $0.distance > $1.distance }) {
-                    drawDetection(ctx: ctx, det: det, ego: ego, pxPerMeter: pxPerMeter)
+                    drawDetection(ctx: ctx, det: det, size: canvasSize,
+                                  horizonY: horizonY, egoY: egoY)
                 }
-                // 本车：黑色俯视轿车（红级预警时带红光晕）
-                let egoW = max(1.9 * pxPerMeter, 40)
+                // 自车：深色俯视轿车，位于轨迹带上（红级预警时带红光晕）
+                let egoW = min(canvasSize.width * 0.19, 76)
                 if alertLevel == .danger {
                     let pulse = 0.35 + 0.30 * sin(clock * 10.0)
                     drawThreatGlow(ctx: ctx, center: ego, width: egoW, length: egoW * 2.45,
                                    color: Color.red.opacity(pulse))
                 }
                 drawCar(ctx: ctx, center: ego, width: egoW, length: egoW * 2.45,
-                        body: Color(red: 0.08, green: 0.09, blue: 0.11),
-                        glass: Color(red: 0.02, green: 0.03, blue: 0.05),
+                        body: Color(red: 0.10, green: 0.11, blue: 0.16),
+                        glass: Color(red: 0.03, green: 0.04, blue: 0.07),
                         isEgo: true)
-                // 红级预警：SR 边缘红闪
+                // 过近预警：边缘红闪 / 黄框（提示音关掉时仍有视觉提醒）
                 if alertLevel == .danger {
                     let alpha = 0.45 + 0.40 * sin(clock * 10.0)
                     ctx.stroke(Path(CGRect(x: 3, y: 3,
@@ -58,7 +63,7 @@ struct SRView: View {
                     ctx.stroke(Path(CGRect(x: 2, y: 2,
                                            width: canvasSize.width - 4,
                                            height: canvasSize.height - 4)),
-                               with: .color(Color(red: 1, green: 0.8, blue: 0.1).opacity(0.55)),
+                               with: .color(Color(red: 1, green: 0.8, blue: 0.1).opacity(0.65)),
                                lineWidth: 3)
                 }
             }
@@ -69,164 +74,203 @@ struct SRView: View {
             let dt = min(now.timeIntervalSince(last), 0.1)
             guard dt > 0 else { return }
             clock += dt
-            // 地面滚动速度 = 真实车速；无定位/静止不滚
+            // 滚动速度 = 真实车速；无定位/静止不滚（不猜车速造动感）
             if let speedKmh, speedKmh > 0.5 {
                 scrollMeters += speedKmh / 3.6 * dt
             }
         }
     }
 
-    // MARK: - 地面与车道线
+    // MARK: - 透视投影
 
-    private func drawGround(ctx: GraphicsContext, size: CGSize, ego: CGPoint, pxPerMeter: CGFloat) {
-        // 深蓝渐变地面（中心亮、边缘深，仿小鹏 SR）
-        let bg = Path(CGRect(origin: .zero, size: size))
-        ctx.fill(bg, with: .radialGradient(
-            Gradient(colors: [Color(red: 0.13, green: 0.32, blue: 0.85),
-                              Color(red: 0.05, green: 0.16, blue: 0.62),
-                              Color(red: 0.02, green: 0.08, blue: 0.42)]),
-            center: CGPoint(x: ego.x, y: ego.y - size.height * 0.25),
-            startRadius: 10, endRadius: max(size.width, size.height) * 0.95))
-        // 地面横向参考带（每 10 米一条，随车速向后滚动，营造行驶感）
-        let bandSpacing = 10.0 * Double(pxPerMeter)
-        if bandSpacing > 1 {
-            let offset = CGFloat(scrollMeters.truncatingRemainder(dividingBy: 10.0)) * pxPerMeter
-            var y = ego.y - CGFloat(range) * pxPerMeter + offset
-            while y < size.height {
-                if y > 0 {
-                    var band = Path()
-                    band.move(to: CGPoint(x: 0, y: y))
-                    band.addLine(to: CGPoint(x: size.width, y: y))
-                    ctx.stroke(band, with: .color(.white.opacity(0.05)), lineWidth: 6)
-                }
-                y += CGFloat(bandSpacing)
-            }
+    /// 把「横向米数 / 纵向距离米数」投影到屏幕。
+    /// 纵向用双曲透视：距离 0 落在自车行，距离越远越贴近地平线；
+    /// 横向按该深度处轨迹带半宽换算（本车道半宽约 1.8m 与带边对齐），
+    /// 相邻车道目标自然落在带外。scale 为该深度处目标的绘制缩放。
+    private func project(lateral: Double, distance: Double, size: CGSize,
+                         horizonY: CGFloat, egoY: CGFloat) -> (point: CGPoint, scale: CGFloat) {
+        let d = max(distance, -4)
+        let f = 7.0 / (7.0 + d)  // d=0 → 1，d=7 → 0.5，d=33 → 约 0.18
+        let y = horizonY + (egoY - horizonY) * CGFloat(f)
+        let half = pathHalfWidth(atY: y, size: size, horizonY: horizonY)
+        let x = size.width / 2 + CGFloat(lateral) * half / 1.8
+        let scale = CGFloat(pow(min(max(f, 0.02), 1.6), 0.65))
+        return (CGPoint(x: x, y: y), scale)
+    }
+
+    /// 轨迹带在某屏幕高度处的半宽：带边是直边，向消失点线性收窄。
+    private func pathHalfWidth(atY y: CGFloat, size: CGSize, horizonY: CGFloat) -> CGFloat {
+        let maxHalf = size.width * 0.20  // 屏幕底部处半宽
+        let t = (y - horizonY) / max(size.height - horizonY, 1)
+        return max(maxHalf * t, 1)
+    }
+
+    // MARK: - 背景 / 路面 / 轨迹带
+
+    private func drawBackground(ctx: GraphicsContext, size: CGSize) {
+        // 浅紫到蓝灰的竖向渐变（参考 openpilot 手机版浅色界面）
+        ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .linearGradient(
+            Gradient(colors: [Color(red: 0.88, green: 0.85, blue: 0.97),
+                              Color(red: 0.76, green: 0.76, blue: 0.94),
+                              Color(red: 0.55, green: 0.63, blue: 0.90),
+                              Color(red: 0.42, green: 0.54, blue: 0.86)]),
+            startPoint: .zero, endPoint: CGPoint(x: 0, y: size.height)))
+    }
+
+    private func drawRoadAndPath(ctx: GraphicsContext, size: CGSize,
+                                 horizonY: CGFloat, egoY: CGFloat) {
+        let cx = size.width / 2
+        // 路面梯形（比轨迹带宽，蓝灰半透明，让带与车道线有依托）
+        let roadTopHalf = size.width * 0.035
+        let roadBottomHalf = size.width * 0.48
+        var road = Path()
+        road.move(to: CGPoint(x: cx - roadTopHalf, y: horizonY))
+        road.addLine(to: CGPoint(x: cx + roadTopHalf, y: horizonY))
+        road.addLine(to: CGPoint(x: cx + roadBottomHalf, y: size.height))
+        road.addLine(to: CGPoint(x: cx - roadBottomHalf, y: size.height))
+        road.closeSubpath()
+        ctx.fill(road, with: .linearGradient(
+            Gradient(colors: [Color(red: 0.62, green: 0.66, blue: 0.88).opacity(0.35),
+                              Color(red: 0.45, green: 0.55, blue: 0.85).opacity(0.55)]),
+            startPoint: CGPoint(x: 0, y: horizonY),
+            endPoint: CGPoint(x: 0, y: size.height)))
+
+        // 相邻车道虚线（横向 ±5.4m）：按距离分段绘制，相位随真实车速滚动
+        drawDashedLaneLine(ctx: ctx, lateral: -5.4, size: size, horizonY: horizonY, egoY: egoY)
+        drawDashedLaneLine(ctx: ctx, lateral: 5.4, size: size, horizonY: horizonY, egoY: egoY)
+
+        // 蓝色行驶轨迹带：下宽上窄，顶端收进地平线
+        let topHalf = pathHalfWidth(atY: horizonY + 2, size: size, horizonY: horizonY)
+        let bottomHalf = pathHalfWidth(atY: size.height, size: size, horizonY: horizonY)
+        var band = Path()
+        band.move(to: CGPoint(x: cx - topHalf, y: horizonY + 2))
+        band.addLine(to: CGPoint(x: cx + topHalf, y: horizonY + 2))
+        band.addLine(to: CGPoint(x: cx + bottomHalf, y: size.height))
+        band.addLine(to: CGPoint(x: cx - bottomHalf, y: size.height))
+        band.closeSubpath()
+        ctx.fill(band, with: .linearGradient(
+            Gradient(colors: [Color(red: 0.10, green: 0.55, blue: 1.0).opacity(0.85),
+                              Color(red: 0.02, green: 0.42, blue: 0.98).opacity(0.95)]),
+            startPoint: CGPoint(x: 0, y: horizonY),
+            endPoint: CGPoint(x: 0, y: size.height)))
+        // 轨迹带两侧白边线
+        for sign: CGFloat in [-1, 1] {
+            var edge = Path()
+            edge.move(to: CGPoint(x: cx + sign * topHalf, y: horizonY + 2))
+            edge.addLine(to: CGPoint(x: cx + sign * bottomHalf, y: size.height))
+            ctx.stroke(edge, with: .color(.white.opacity(0.85)), lineWidth: 2)
         }
-        // 地面细微颗粒（确定性伪随机，随滚动下移并循环，避免每帧闪烁）
-        var seed: UInt64 = 88172645463325252
-        let scrollPx = CGFloat(scrollMeters) * pxPerMeter
-        for _ in 0..<90 {
-            seed = seed &* 6364136223846793005 &+ 1442695040888963407
-            let fx = CGFloat((seed >> 33) % 1000) / 1000
-            seed = seed &* 6364136223846793005 &+ 1442695040888963407
-            let fy = CGFloat((seed >> 33) % 1000) / 1000
-            let r: CGFloat = 1.1
-            let py = (fy * size.height + scrollPx).truncatingRemainder(dividingBy: size.height)
-            ctx.fill(Path(ellipseIn: CGRect(x: fx * size.width, y: py,
-                                            width: r, height: r)),
-                     with: .color(.white.opacity(0.16)))
-        }
-        // 距离圈（弱化，只作参考）
-        for d in stride(from: 10.0, through: range, by: 10.0) {
-            let r = CGFloat(d) * pxPerMeter
-            ctx.stroke(Path(ellipseIn: CGRect(x: ego.x - r, y: ego.y - r,
-                                              width: r * 2, height: r * 2)),
-                       with: .color(.white.opacity(0.07)), lineWidth: 1)
+
+        // 带上白色前进箭头：每 7 米一个，位置随真实车速向自车滚动；
+        // 静止/无定位时停住，不制造假行驶感
+        let arrowCycle = 7.0
+        let arrowOffset = scrollMeters.truncatingRemainder(dividingBy: arrowCycle)
+        for i in 0..<9 {
+            let d = 5.0 + Double(i) * arrowCycle - arrowOffset
+            guard d > 1.5, d < range + 10 else { continue }
+            let (p, scale) = project(lateral: 0, distance: d, size: size,
+                                     horizonY: horizonY, egoY: egoY)
+            drawArrow(ctx: ctx, center: p, size: max(30 * scale, 7))
         }
     }
 
-    private func drawLaneLines(ctx: GraphicsContext, size: CGSize, ego: CGPoint, pxPerMeter: CGFloat) {
-        let top = -10.0
-        let bottom = size.height + 10
-        // 虚线相位随滚动距离推进（每周期 24pt），车动线动、车停线停
-        let dashPhase = -(CGFloat(scrollMeters) * pxPerMeter)
-            .truncatingRemainder(dividingBy: 24)
-        func vline(_ metersX: Double, color: Color, width: CGFloat, dash: [CGFloat] = []) {
-            let x = ego.x + CGFloat(metersX) * pxPerMeter
-            var p = Path()
-            p.move(to: CGPoint(x: x, y: top))
-            p.addLine(to: CGPoint(x: x, y: bottom))
-            ctx.stroke(p, with: .color(color),
-                       style: StrokeStyle(lineWidth: width, dash: dash, dashPhase: dashPhase))
+    /// 一条按透视分段的白色虚线；虚线相位由滚动距离推进（车动线动、车停线停）。
+    private func drawDashedLaneLine(ctx: GraphicsContext, lateral: Double, size: CGSize,
+                                    horizonY: CGFloat, egoY: CGFloat) {
+        let cycle = 6.0   // 3 米实段 + 3 米间隔
+        let offset = scrollMeters.truncatingRemainder(dividingBy: cycle)
+        var d = -6.0 - offset
+        while d < range + 12 {
+            let (p1, s1) = project(lateral: lateral, distance: d, size: size,
+                                   horizonY: horizonY, egoY: egoY)
+            let (p2, _) = project(lateral: lateral, distance: d + 3, size: size,
+                                  horizonY: horizonY, egoY: egoY)
+            var seg = Path()
+            seg.move(to: p1)
+            seg.addLine(to: p2)
+            ctx.stroke(seg, with: .color(.white.opacity(0.75)),
+                       style: StrokeStyle(lineWidth: max(3.5 * s1, 1), lineCap: .round))
+            d += cycle
         }
-        // 实线上的流动刻度（每 6 米一小段亮痕），让实线也有速度感
-        func flowTicks(_ metersX: Double) {
-            let x = ego.x + CGFloat(metersX) * pxPerMeter
-            let spacing = 6.0 * Double(pxPerMeter)
-            guard spacing > 1 else { return }
-            let offset = CGFloat(scrollMeters.truncatingRemainder(dividingBy: 6.0)) * pxPerMeter
-            var y = ego.y - CGFloat(range) * pxPerMeter + offset
-            while y < size.height {
-                var tick = Path()
-                tick.move(to: CGPoint(x: x, y: y))
-                tick.addLine(to: CGPoint(x: x, y: y + 10))
-                ctx.stroke(tick, with: .color(.white.opacity(0.35)), lineWidth: 3.5)
-                y += CGFloat(spacing)
-            }
-        }
-        // 本车道两侧白色实线
-        vline(-1.8, color: .white.opacity(0.85), width: 2.5)
-        vline(1.8, color: .white.opacity(0.85), width: 2.5)
-        // 相邻车道外侧白色虚线
-        vline(5.4, color: .white.opacity(0.45), width: 2, dash: [14, 10])
-        // 对向车道黄色双线
-        let yellow = Color(red: 0.98, green: 0.78, blue: 0.10)
-        vline(-3.75, color: yellow.opacity(0.95), width: 2.5)
-        vline(-3.45, color: yellow.opacity(0.95), width: 2.5)
-        vline(-7.2, color: .white.opacity(0.35), width: 2, dash: [14, 10])
-        flowTicks(-1.8)
-        flowTicks(1.8)
+    }
+
+    /// 轨迹带上的白色上箭头（参考图带内箭头）
+    private func drawArrow(ctx: GraphicsContext, center: CGPoint, size s: CGFloat) {
+        var arrow = Path()
+        arrow.move(to: CGPoint(x: center.x, y: center.y - s * 0.55))
+        arrow.addLine(to: CGPoint(x: center.x + s * 0.34, y: center.y - s * 0.05))
+        arrow.addLine(to: CGPoint(x: center.x + s * 0.13, y: center.y - s * 0.05))
+        arrow.addLine(to: CGPoint(x: center.x + s * 0.13, y: center.y + s * 0.55))
+        arrow.addLine(to: CGPoint(x: center.x - s * 0.13, y: center.y + s * 0.55))
+        arrow.addLine(to: CGPoint(x: center.x - s * 0.13, y: center.y - s * 0.05))
+        arrow.addLine(to: CGPoint(x: center.x - s * 0.34, y: center.y - s * 0.05))
+        arrow.closeSubpath()
+        ctx.fill(arrow, with: .color(.white.opacity(0.85)))
     }
 
     // MARK: - 检测目标
 
-    private func drawDetection(ctx: GraphicsContext, det: Detection, ego: CGPoint, pxPerMeter: CGFloat) {
+    private func drawDetection(ctx: GraphicsContext, det: Detection, size: CGSize,
+                               horizonY: CGFloat, egoY: CGFloat) {
         let p = det.srPoint
-        guard p.y > -6, p.y < range + 6 else { return }
-        let center = CGPoint(x: ego.x + CGFloat(p.x) * pxPerMeter,
-                             y: ego.y - CGFloat(p.y) * pxPerMeter)
+        guard p.y > -4, p.y < range + 15 else { return }
+        let (center, scale) = project(lateral: p.x, distance: p.y, size: size,
+                                      horizonY: horizonY, egoY: egoY)
+        let egoW = min(size.width * 0.19, 76)
         let threatColor: Color? = det.threat == .danger ? .red
             : det.threat == .warn ? Color(red: 1, green: 0.8, blue: 0.1) : nil
 
         switch det.classId {
-        case 2, 5, 7: // 汽车 / 公交 / 货车：白色俯视轿车（大车更长更宽）
-            let baseW: CGFloat = det.classId == 2 ? 1.9 : 2.5
+        case 2, 5, 7: // 汽车 / 公交 / 货车：白色俯视车（大车更长更宽）
+            let baseW: CGFloat = det.classId == 2 ? egoW : egoW * 1.3
             let ratio: CGFloat = det.classId == 2 ? 2.45 : 3.4
-            let w = max(baseW * pxPerMeter, 36)
+            let w = max(baseW * scale, 15)
             if let tc = threatColor {
                 drawThreatGlow(ctx: ctx, center: center, width: w, length: w * ratio, color: tc)
             }
             drawCar(ctx: ctx, center: center, width: w, length: w * ratio,
-                    body: Color(red: 0.96, green: 0.97, blue: 0.98),
-                    glass: Color(red: 0.62, green: 0.66, blue: 0.70),
+                    body: Color(red: 0.97, green: 0.98, blue: 0.99),
+                    glass: Color(red: 0.45, green: 0.52, blue: 0.62),
                     isEgo: false)
         case 1, 3: // 自行车 / 摩托：窄车身 + 骑行者
-            let w = max(0.8 * pxPerMeter, 16)
+            let w = max(egoW * 0.42 * scale, 10)
             if let tc = threatColor {
                 drawThreatGlow(ctx: ctx, center: center, width: w, length: w * 2.4, color: tc)
             }
             drawCar(ctx: ctx, center: center, width: w, length: w * 2.4,
-                    body: Color(red: 0.92, green: 0.93, blue: 0.95),
-                    glass: Color(red: 0.35, green: 0.38, blue: 0.42),
+                    body: Color(red: 0.94, green: 0.95, blue: 0.97),
+                    glass: Color(red: 0.30, green: 0.34, blue: 0.40),
                     isEgo: false)
-            drawPerson(ctx: ctx, center: center, height: max(1.1 * pxPerMeter, 22))
+            drawPerson(ctx: ctx, center: center, height: max(56 * scale, 15),
+                       ink: Color(red: 0.10, green: 0.12, blue: 0.22))
         case 0: // 行人：小人形标记
             if let tc = threatColor {
                 ctx.fill(Path(ellipseIn: CGRect(x: center.x - 16, y: center.y - 16,
                                                 width: 32, height: 32)),
                          with: .color(tc.opacity(0.30)))
             }
-            drawPerson(ctx: ctx, center: center, height: max(1.4 * pxPerMeter, 26))
+            drawPerson(ctx: ctx, center: center, height: max(64 * scale, 18),
+                       ink: Color(red: 0.10, green: 0.12, blue: 0.22))
         case 9: // 交通灯：灯杆 + 红黄绿点
-            drawTrafficLight(ctx: ctx, center: center)
+            drawTrafficLight(ctx: ctx, center: center, scale: scale)
         default:
             ctx.fill(Path(ellipseIn: CGRect(x: center.x - 7, y: center.y - 7,
                                             width: 14, height: 14)),
                      with: .color(.white.opacity(0.9)))
         }
 
-        // 距离标注（保留 LiDAR/估算来源）
+        // 距离标注（逐目标保留实测 / 估算来源）
         let text = det.distanceSource == .lidar
-            ? "\(det.label) \(String(format: "%.1f", det.distance))m·LiDAR"
+            ? "\(det.label) \(String(format: "%.1f", det.distance))m·LiDAR实测"
             : "\(det.label) \(Int(det.distance))m·估算"
-        let labelY = center.y - max(1.9 * pxPerMeter, 36) * 1.35
+        let labelY = center.y - max(egoW * scale, 15) * 1.45
         let resolved = ctx.resolve(Text(text).font(.system(size: 10, weight: .semibold))
             .foregroundColor(.white))
-        let textSize = resolved.measure(in: CGSize(width: 200, height: 30))
+        let textSize = resolved.measure(in: CGSize(width: 220, height: 30))
         let pill = CGRect(x: center.x - textSize.width / 2 - 6, y: labelY - textSize.height / 2 - 3,
                           width: textSize.width + 12, height: textSize.height + 6)
         ctx.fill(Path(roundedRect: pill, cornerRadius: pill.height / 2),
-                 with: .color(.black.opacity(0.45)))
+                 with: .color(.black.opacity(0.50)))
         ctx.draw(resolved, at: CGPoint(x: center.x, y: labelY))
     }
 
@@ -250,7 +294,7 @@ struct SRView: View {
         // 柔和阴影
         ctx.fill(Path(roundedRect: CGRect(x: x + 3, y: y + 5, width: w, height: l),
                       cornerRadius: w * 0.30),
-                 with: .color(.black.opacity(0.35)))
+                 with: .color(.black.opacity(0.28)))
         // 车轮（四角深色小块，略探出车身）
         let wheelW = w * 0.10, wheelL = l * 0.13
         for (wx, wy) in [(x - wheelW * 0.4, y + l * 0.13), (x + w - wheelW * 0.6, y + l * 0.13),
@@ -272,20 +316,17 @@ struct SRView: View {
                           control1: CGPoint(x: x + w * 0.85, y: y + l),
                           control2: CGPoint(x: x + w * 0.65, y: y + l))
         bodyPath.addCurve(to: CGPoint(x: x, y: y + l * 0.88),
-                          control1: CGPoint(x: x + w * 0.35, y: y + l),
-                          control2: CGPoint(x: x + w * 0.15, y: y + l))
-        bodyPath.addCurve(to: CGPoint(x: x, y: y + l * 0.22),
                           control1: CGPoint(x: x, y: y + l * 0.75),
                           control2: CGPoint(x: x, y: y + l * 0.55))
-        bodyPath.addCurve(to: CGPoint(x: center.x, y: y),
-                          control1: CGPoint(x: x, y: y + l * 0.08),
+        bodyPath.addCurve(to: CGPoint(x: x, y: y + l * 0.22),
+                          control1: CGPoint(x: x, y: y + l * 0.75),
                           control2: CGPoint(x: x + w * 0.18, y: y))
         bodyPath.closeSubpath()
         // 车身渐变（左亮右暗出立体感）
         ctx.fill(bodyPath, with: .linearGradient(
             Gradient(colors: [body.opacity(1.0), body.opacity(0.82)]),
             startPoint: CGPoint(x: x, y: y), endPoint: CGPoint(x: x + w, y: y + l)))
-        ctx.stroke(bodyPath, with: .color(.black.opacity(isEgo ? 0.55 : 0.18)), lineWidth: 1)
+        ctx.stroke(bodyPath, with: .color(.black.opacity(isEgo ? 0.55 : 0.25)), lineWidth: 1)
         // 玻璃车顶（前挡+车顶+后挡一体深色区）
         let glassRect = CGRect(x: x + w * 0.14, y: y + l * 0.24,
                                width: w * 0.72, height: l * 0.52)
@@ -321,13 +362,12 @@ struct SRView: View {
         }
     }
 
-    /// 小人形标记（俯视/简化人形：头+躯干+双腿）
-    private func drawPerson(ctx: GraphicsContext, center: CGPoint, height h: CGFloat) {
+    /// 小人形标记（简化人形：头+躯干+双腿）
+    private func drawPerson(ctx: GraphicsContext, center: CGPoint, height h: CGFloat, ink: Color) {
         // 阴影
         ctx.fill(Path(ellipseIn: CGRect(x: center.x - h * 0.22, y: center.y + h * 0.34,
                                         width: h * 0.44, height: h * 0.14)),
-                 with: .color(.black.opacity(0.35)))
-        let ink = Color.white
+                 with: .color(.black.opacity(0.25)))
         let headR = h * 0.13
         ctx.fill(Path(ellipseIn: CGRect(x: center.x - headR, y: center.y - h / 2,
                                         width: headR * 2, height: headR * 2)),
@@ -349,8 +389,8 @@ struct SRView: View {
                    style: StrokeStyle(lineWidth: max(h * 0.09, 2.5), lineCap: .round, lineJoin: .round))
     }
 
-    private func drawTrafficLight(ctx: GraphicsContext, center: CGPoint) {
-        let boxW: CGFloat = 14, boxH: CGFloat = 34
+    private func drawTrafficLight(ctx: GraphicsContext, center: CGPoint, scale: CGFloat) {
+        let boxW = max(14 * scale, 9), boxH = boxW * 2.4
         let rect = CGRect(x: center.x - boxW / 2, y: center.y - boxH / 2,
                           width: boxW, height: boxH)
         ctx.fill(Path(roundedRect: rect, cornerRadius: 4),
@@ -358,8 +398,9 @@ struct SRView: View {
         let colors: [Color] = [.red, Color(red: 1, green: 0.8, blue: 0.1), .green]
         for (i, c) in colors.enumerated() {
             let cy = rect.minY + boxH * (0.22 + 0.28 * CGFloat(i))
-            ctx.fill(Path(ellipseIn: CGRect(x: center.x - 3.5, y: cy - 3.5,
-                                            width: 7, height: 7)),
+            let r = boxW * 0.25
+            ctx.fill(Path(ellipseIn: CGRect(x: center.x - r, y: cy - r,
+                                            width: r * 2, height: r * 2)),
                      with: .color(c))
         }
     }

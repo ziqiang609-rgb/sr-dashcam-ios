@@ -22,11 +22,11 @@ final class LiDARManager: NSObject, ObservableObject {
     }
 
     @Published private(set) var isRunning = false
-    /// 最近一帧预览图（已裁成 16:9，与检测框坐标一致）
+    /// 最近一帧预览图（已转正并裁成竖屏 9:16，与检测框坐标一致）
     @Published private(set) var previewImage: UIImage?
     @Published private(set) var statusMessage: String?
 
-    /// 帧回调：已转换成 1280x720 BGRA 的 pixel buffer + 时间戳。
+    /// 帧回调：已转换成竖屏 720x1280 BGRA 的 pixel buffer + 时间戳。
     /// 在 frameQueue 上调用（与录制 writer 同一队列，避免并发写 writer）。
     var onFrame: ((CVPixelBuffer, CMTime) -> Void)?
 
@@ -82,7 +82,7 @@ final class LiDARManager: NSObject, ObservableObject {
 
     // MARK: - 深度采样
 
-    /// 对检测框（归一化坐标，相对裁剪后的 16:9 画面）中心区域采样深度中位数（米）。
+    /// 对检测框（归一化坐标，相对转正裁剪后的竖屏 9:16 画面）中心区域采样深度中位数（米）。
     /// 无深度图、样本不足或距离超出 LiDAR 可靠范围时返回 nil，调用方回退估算。
     func medianDepth(inCroppedBox box: CGRect) -> Double? {
         depthLock.lock()
@@ -92,14 +92,21 @@ final class LiDARManager: NSObject, ObservableObject {
         depthLock.unlock()
         guard let depthMap, capturedSize.width > 0, capturedSize.height > 0 else { return nil }
 
-        // 16:9 中心裁剪坐标 -> 原始 capturedImage 坐标
-        let cropHeight = capturedSize.width * 9.0 / 16.0
-        let cropY = (capturedSize.height - cropHeight) / 2
-        let fullBox = CGRect(
-            x: box.minX,
-            y: (cropY + box.minY * cropHeight) / capturedSize.height,
-            width: box.width,
-            height: box.height * cropHeight / capturedSize.height)
+        // 坐标映射（竖屏）：capturedImage / depthMap 始终是传感器原生横向
+        // （如 1920x1440），检测框在「顺时针转正 90° + 中心裁 9:16」的竖屏画面上。
+        // ① 裁剪框 → 转正后整图（1440x1920）归一化坐标 (rx, ry, rw, rh)；
+        // ② 转正的逆映射：原图点 (u, v) 转正后为 (1-v, u)，
+        //    故原图框 x=ry、y=1-rx-rw、宽=rh、高=rw（宽高互换，别写反）。
+        let rotatedW = capturedSize.height
+        let rotatedH = capturedSize.width
+        let cropWidth = rotatedH * 9.0 / 16.0
+        guard cropWidth <= rotatedW else { return nil }  // 格式异常时回退估算，不乱映射
+        let cropX = (rotatedW - cropWidth) / 2
+        let rx = (cropX + box.minX * cropWidth) / rotatedW
+        let rw = box.width * cropWidth / rotatedW
+        let ry = box.minY
+        let rh = box.height
+        let fullBox = CGRect(x: ry, y: 1 - rx - rw, width: rh, height: rw)
 
         let depthW = CVPixelBufferGetWidth(depthMap)
         let depthH = CVPixelBufferGetHeight(depthMap)
@@ -161,28 +168,35 @@ final class LiDARManager: NSObject, ObservableObject {
 
     // MARK: - 帧转换
 
-    /// capturedImage（YCbCr，约 1920x1440）中心裁 16:9 并缩放到 1280x720 BGRA，
-    /// 与 AVCapture 模式的帧规格一致，检测/录制/水印管线无需区分来源。
+    /// capturedImage（YCbCr，约 1920x1440，传感器原生横向）顺时针转正 90°、
+    /// 中心裁 9:16 并缩放到竖屏 720x1280 BGRA，与 AVCapture 模式的帧规格一致，
+    /// 检测/录制/水印管线无需区分来源。深度采样坐标映射见 medianDepth。
     private func convertedBuffer(from captured: CVPixelBuffer) -> (CVPixelBuffer, CIImage)? {
         let width = CVPixelBufferGetWidth(captured)
         let height = CVPixelBufferGetHeight(captured)
         guard width > 0, height > 0 else { return nil }
         var image = CIImage(cvPixelBuffer: captured)
-        let cropHeight = CGFloat(width) * 9.0 / 16.0
-        if CGFloat(height) > cropHeight {
-            let cropY = (CGFloat(height) - cropHeight) / 2
-            image = image.cropped(to: CGRect(x: 0, y: cropY,
-                                             width: CGFloat(width), height: cropHeight))
-            image = image.transformed(by: CGAffineTransform(translationX: 0, y: -cropY))
+        // 竖屏转正：CIImage 坐标 y 轴向上，顺时针 90° 为 rotationAngle -π/2；
+        // 旋转后 extent 原点偏移，平移回原点（尺寸变为 1440x1920）
+        image = image.transformed(by: CGAffineTransform(rotationAngle: -.pi / 2))
+        image = image.transformed(by: CGAffineTransform(
+            translationX: -image.extent.minX, y: -image.extent.minY))
+        // 中心裁 9:16（裁左右，高度不变）
+        let cropWidth = image.extent.height * 9.0 / 16.0
+        if image.extent.width > cropWidth {
+            let cropX = (image.extent.width - cropWidth) / 2
+            image = image.cropped(to: CGRect(x: cropX, y: 0,
+                                             width: cropWidth, height: image.extent.height))
+            image = image.transformed(by: CGAffineTransform(translationX: -cropX, y: 0))
         }
-        let scale = 1280.0 / CGFloat(width)
+        let scale = 720.0 / image.extent.width
         image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
 
         if bufferPool == nil {
             let attrs: [String: Any] = [
                 kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-                kCVPixelBufferWidthKey as String: 1280,
-                kCVPixelBufferHeightKey as String: 720,
+                kCVPixelBufferWidthKey as String: 720,
+                kCVPixelBufferHeightKey as String: 1280,
                 kCVPixelBufferIOSurfacePropertiesKey as String: [:]
             ]
             CVPixelBufferPoolCreate(nil, nil, attrs as CFDictionary, &bufferPool)

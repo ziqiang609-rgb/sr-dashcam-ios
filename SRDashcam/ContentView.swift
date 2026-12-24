@@ -1,6 +1,12 @@
 import SwiftUI
 import AVFoundation
 
+/// 主界面（2.2，openpilot 风格竖屏）：
+/// 全屏蓝色行驶轨迹带（SRView）+ 左上大号 GPS 车速 + 左右半透明参数卡
+/// + 右下摄像头小窗（PiP，点按切换大小、可隐藏）+ 底部按钮。
+///
+/// 只做感知显示，不控制车辆；状态文案只写真实感知状态
+/// （感知中 / 未检测到目标 / 前车偏近等），距离逐项标注实测 / 估算。
 struct ContentView: View {
     @StateObject private var camera = CameraManager()
     @StateObject private var location = LocationManager()
@@ -8,59 +14,64 @@ struct ContentView: View {
     @State private var detectorMessage: String? = "识别模型加载中…"
     /// 当前选择的识别模型（与 Detector 的 UserDefaults 记忆一致）
     @State private var selectedModel: DetectionModel = Detector.savedModel()
-    /// 最近一帧推理耗时（毫秒）与检出数，供模型对比
+    /// 最近一帧推理耗时（毫秒）与检出数，供模型对比；0 表示尚无统计
     @State private var inferenceMs: Double = 0
     @State private var detectionCount: Int = 0
     @State private var showClips = false
+    /// 摄像头小窗：是否显示、是否放大（隐藏只关预览，检测与录制继续）
+    @State private var pipVisible = true
+    @State private var pipLarge = false
     @Environment(\.scenePhase) private var scenePhase
 
+    /// 界面版本号（与 project.yml MARKETING_VERSION 一致，屏幕上可见）
+    private let appVersion = "2.2"
+    private let ink = Color(red: 0.08, green: 0.10, blue: 0.24)
+    private let inkSoft = Color(red: 0.08, green: 0.10, blue: 0.24).opacity(0.62)
+
     var body: some View {
-        GeometryReader { geo in
-            VStack(spacing: 0) {
-                HStack(spacing: 0) {
-                    // 左侧 SR 俯视图（真实检测）
-                    ZStack(alignment: .topLeading) {
-                        SRView(detections: camera.detections,
-                               speedKmh: location.speedKmh,
-                               alertLevel: collisionAlert.level)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("SR 实时感知").font(.headline).foregroundColor(.white)
-                            Text(statusLine)
-                                .font(.caption2).foregroundColor(.white.opacity(0.75))
-                                .fixedSize(horizontal: false, vertical: true)
-                            Text("\(selectedModel.displayName) · \(String(format: "%.0f", inferenceMs))ms · 检出 \(detectionCount)")
-                                .font(.caption2.bold()).foregroundColor(.cyan.opacity(0.9))
-                            if collisionAlert.level != .none,
-                               let dist = collisionAlert.nearestDistance {
-                                Text(collisionAlert.level == .danger
-                                     ? "⚠️ 前车过近 \(String(format: "%.1f", dist))m\(collisionAlert.nearestIsLiDAR ? "·LiDAR" : "·估算")"
-                                     : "前车偏近 \(String(format: "%.1f", dist))m\(collisionAlert.nearestIsLiDAR ? "·LiDAR" : "·估算")")
-                                    .font(.subheadline.bold())
-                                    .foregroundColor(.white)
-                                    .padding(.horizontal, 8).padding(.vertical, 4)
-                                    .background(collisionAlert.level == .danger
-                                                ? Color.red.opacity(0.85)
-                                                : Color.orange.opacity(0.85))
-                                    .cornerRadius(8)
-                            }
-                        }
-                        .padding(10)
-                    }
-                    .frame(width: geo.size.width * 0.44)
+        ZStack {
+            // 全屏轨迹带背景（真实检测目标画在带上/带旁）
+            SRView(detections: camera.detections,
+                   speedKmh: location.speedKmh,
+                   alertLevel: collisionAlert.level)
+                .ignoresSafeArea()
 
-                    // 右侧摄像头实景 + 检测框（+ 多摄画中画 / LiDAR 预览）
-                    ZStack {
-                        Color.black
-                        mainPreview
-                        DetectionOverlay(detections: camera.detections)
-                        speedBadge
-                    }
+            VStack(spacing: 10) {
+                header
+                cardsRow
+                if collisionAlert.level != .none,
+                   let dist = collisionAlert.nearestDistance {
+                    alertBanner(distance: dist)
                 }
-
+                Spacer()
                 bottomBar
             }
+            .padding(.horizontal, 14)
+            .padding(.top, 6)
+            .padding(.bottom, 8)
         }
-        .background(Color.black)
+        // 摄像头小窗：右下、底部按钮上方；点按预览切换大小，角上按钮隐藏
+        .overlay(alignment: .bottomTrailing) {
+            if pipVisible {
+                cameraPiP
+                    .padding(.trailing, 14)
+                    .padding(.bottom, 132)
+            } else {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) { pipVisible = true }
+                } label: {
+                    Label("摄像头", systemImage: "video.fill")
+                        .font(.caption.bold())
+                        .padding(.horizontal, 12).padding(.vertical, 9)
+                        .background(.white.opacity(0.72))
+                        .cornerRadius(20)
+                        .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
+                }
+                .foregroundColor(ink)
+                .padding(.trailing, 14)
+                .padding(.bottom, 132)
+            }
+        }
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true  // 屏幕常亮
             camera.location = location
@@ -118,19 +129,228 @@ struct ContentView: View {
         }
     }
 
-    private var statusLine: String {
-        if let detectorMessage { return detectorMessage }
-        if let modeMessage = camera.modeMessage { return modeMessage }
-        if camera.lidarEnabled {
-            return "LiDAR 实测（6m 内）· 更远为估算，不能替代驾驶判断"
+    // MARK: - 左上：状态 + 大号车速
+
+    private var header: some View {
+        HStack(alignment: .top, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(detectorMessage == nil ? Color.green : Color.orange)
+                        .frame(width: 9, height: 9)
+                    Text(statusText)
+                        .font(.subheadline.bold())
+                        .foregroundColor(ink)
+                    if inferenceMs > 0 {
+                        Text("\(String(format: "%.0f", inferenceMs))ms")
+                            .font(.subheadline)
+                            .foregroundColor(inkSoft)
+                    }
+                }
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    // GPS 真实车速，无定位显示 --
+                    Text(location.speedKmh.map { String(format: "%.0f", $0) } ?? "--")
+                        .font(.system(size: 76, weight: .bold, design: .rounded))
+                        .foregroundColor(ink)
+                    Text("km/h")
+                        .font(.title3)
+                        .foregroundColor(inkSoft)
+                }
+                HStack(spacing: 6) {
+                    pill(location.speedKmh == nil ? "无定位 · 车速 --" : "GPS 车速")
+                    pill("v\(appVersion) · 仅感知显示")
+                }
+            }
+            Spacer()
         }
-        if camera.multiCamEnabled {
-            return "多摄开启 · 主摄\(camera.activeLens.rawValue) · 距离为估算"
-        }
-        return "单摄像头感知 · 距离为估算，不能替代驾驶判断"
     }
 
-    // MARK: - 预览区
+    private var statusText: String {
+        if let detectorMessage { return detectorMessage }
+        if camera.detections.isEmpty { return "未检测到目标" }
+        return "感知中"
+    }
+
+    private func pill(_ text: String) -> some View {
+        Text(text)
+            .font(.caption.bold())
+            .foregroundColor(ink)
+            .padding(.horizontal, 10).padding(.vertical, 4)
+            .background(.white.opacity(0.55))
+            .cornerRadius(14)
+    }
+
+    // MARK: - 左右参数卡
+
+    private var cardsRow: some View {
+        HStack(alignment: .top, spacing: 10) {
+            leftCard
+            Spacer(minLength: 40)
+            rightCard
+        }
+    }
+
+    /// 左卡：模型 / 推理耗时 / 检出数 / 感知模式（均为真实值）
+    private var leftCard: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            cardRow(label: "模型", value: selectedModel.displayName)
+            cardRow(label: "推理", value: inferenceMs > 0
+                    ? "\(String(format: "%.0f", inferenceMs)) ms" : "--")
+            cardRow(label: "检出", value: "\(detectionCount)")
+            cardRow(label: "模式", value: modeText)
+            if let message = detectorMessage ?? camera.modeMessage {
+                Text(message)
+                    .font(.caption2)
+                    .foregroundColor(Color(red: 0.75, green: 0.25, blue: 0.10))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Text("距离为估算时不能替代驾驶判断；本界面只显示感知，不控制车辆。")
+                .font(.caption2)
+                .foregroundColor(inkSoft)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(width: 124, alignment: .leading)
+        .padding(12)
+        .background(.white.opacity(0.58))
+        .cornerRadius(18)
+        .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
+    }
+
+    /// 右卡：本车道前车距离（实测/估算标注）+ 前车速估算
+    private var rightCard: some View {
+        VStack(alignment: .trailing, spacing: 7) {
+            VStack(alignment: .trailing, spacing: 1) {
+                Text("前车距离").font(.caption).foregroundColor(inkSoft)
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Text(frontDistanceText)
+                        .font(.title2.bold())
+                        .foregroundColor(ink)
+                    if collisionAlert.nearestDistance != nil {
+                        Text(collisionAlert.nearestIsLiDAR ? "LiDAR实测" : "估算")
+                            .font(.caption2.bold())
+                            .foregroundColor(inkSoft)
+                    }
+                }
+            }
+            VStack(alignment: .trailing, spacing: 1) {
+                Text("前车速（估算）").font(.caption).foregroundColor(inkSoft)
+                Text(frontSpeedText)
+                    .font(.title3.bold())
+                    .foregroundColor(ink)
+            }
+            Text(frontStatusText)
+                .font(.caption.bold())
+                .foregroundColor(frontStatusColor)
+                .multilineTextAlignment(.trailing)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(width: 124, alignment: .trailing)
+        .padding(12)
+        .background(.white.opacity(0.58))
+        .cornerRadius(18)
+        .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
+    }
+
+    private func cardRow(label: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(label).font(.caption).foregroundColor(inkSoft)
+            Text(value).font(.headline).foregroundColor(ink)
+                .lineLimit(1).minimumScaleFactor(0.75)
+        }
+    }
+
+    private var modeText: String {
+        if camera.lidarEnabled { return "LiDAR · 6m内实测" }
+        if camera.multiCamEnabled { return "多摄 · 主摄\(camera.activeLens.rawValue)" }
+        return "单摄 · 距离估算"
+    }
+
+    private var frontDistanceText: String {
+        guard let dist = collisionAlert.nearestDistance else { return "--" }
+        return collisionAlert.nearestIsLiDAR
+            ? String(format: "%.1f m", dist)
+            : "\(Int(dist)) m"
+    }
+
+    /// 前车速只能由「自车速 − 距离变化率」估算，算不出显示 --
+    private var frontSpeedText: String {
+        guard let estimate = collisionAlert.frontSpeedKmhEstimate else { return "--" }
+        return "\(String(format: "%.0f", estimate)) km/h"
+    }
+
+    private var frontStatusText: String {
+        if collisionAlert.nearestDistance == nil {
+            return camera.detections.isEmpty ? "未检测到目标" : "未检测到本车道前车"
+        }
+        switch collisionAlert.level {
+        case .danger: return "前车过近"
+        case .warn: return "前车偏近"
+        case .none: return "感知中 · 本车道前车"
+        }
+    }
+
+    private var frontStatusColor: Color {
+        switch collisionAlert.level {
+        case .danger: return .red
+        case .warn: return Color(red: 0.85, green: 0.50, blue: 0.0)
+        case .none: return inkSoft
+        }
+    }
+
+    private func alertBanner(distance: Double) -> some View {
+        Text(collisionAlert.level == .danger
+             ? "⚠️ 前车过近 \(String(format: "%.1f", distance))m\(collisionAlert.nearestIsLiDAR ? "·LiDAR实测" : "·估算")"
+             : "前车偏近 \(String(format: "%.1f", distance))m\(collisionAlert.nearestIsLiDAR ? "·LiDAR实测" : "·估算")")
+            .font(.subheadline.bold())
+            .foregroundColor(.white)
+            .padding(.horizontal, 14).padding(.vertical, 7)
+            .background(collisionAlert.level == .danger
+                        ? Color.red.opacity(0.88)
+                        : Color.orange.opacity(0.88))
+            .cornerRadius(16)
+            .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
+    }
+
+    // MARK: - 摄像头小窗 PiP
+
+    private var pipSize: CGSize {
+        pipLarge ? CGSize(width: 168, height: 299) : CGSize(width: 104, height: 185)
+    }
+
+    private var cameraPiP: some View {
+        ZStack(alignment: .topTrailing) {
+            // 预览 + 检测框；点按这一层切换小窗大小
+            ZStack {
+                Color.black
+                mainPreview
+                DetectionOverlay(detections: camera.detections)
+            }
+            .frame(width: pipSize.width, height: pipSize.height)
+            .clipped()
+            .cornerRadius(14)
+            .overlay(RoundedRectangle(cornerRadius: 14)
+                .stroke(.white.opacity(0.75), lineWidth: 1.5))
+            .shadow(color: .black.opacity(0.30), radius: 10, y: 4)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                withAnimation(.easeInOut(duration: 0.2)) { pipLarge.toggle() }
+            }
+
+            // 隐藏小窗（只关预览，检测与录制继续）
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) { pipVisible = false }
+            } label: {
+                Image(systemName: "eye.slash.fill")
+                    .font(.caption.bold())
+                    .padding(7)
+                    .background(.black.opacity(0.55))
+                    .foregroundColor(.white)
+                    .clipShape(Circle())
+            }
+            .padding(6)
+        }
+        .frame(width: pipSize.width, height: pipSize.height)
+    }
 
     @ViewBuilder
     private var mainPreview: some View {
@@ -155,42 +375,44 @@ struct ContentView: View {
         }
     }
 
-
-    /// 多摄双路预览：主摄全屏、第二路画中画，点画中画交换。
+    /// 多摄双路预览（小窗内）：主摄铺满小窗，第二路小图嵌在左下，
+    /// 点第二路小图切换主摄（检测+录制随主摄走）。
     /// 两路预览视图身份稳定，只改 frame/层级，不重复建连接。
     private var multiCamPreview: some View {
         GeometryReader { geo in
-            let pipSize = CGSize(width: 200, height: 112)
-            let pipOrigin = CGPoint(x: 12, y: 12)
+            let insetSize = CGSize(width: geo.size.width * 0.38,
+                                   height: geo.size.width * 0.38 * 16 / 9)
+            let insetOrigin = CGPoint(x: 6, y: geo.size.height - insetSize.height - 6)
             ZStack(alignment: .topLeading) {
                 CameraPreview(session: camera.session, previewLayer: camera.widePreviewLayer)
                     .id("wide-\(camera.sessionGeneration)")
-                    .frame(width: camera.activeLens == .wide ? geo.size.width : pipSize.width,
-                           height: camera.activeLens == .wide ? geo.size.height : pipSize.height)
-                    .offset(x: camera.activeLens == .wide ? 0 : pipOrigin.x,
-                            y: camera.activeLens == .wide ? 0 : pipOrigin.y)
+                    .frame(width: camera.activeLens == .wide ? geo.size.width : insetSize.width,
+                           height: camera.activeLens == .wide ? geo.size.height : insetSize.height)
+                    .offset(x: camera.activeLens == .wide ? 0 : insetOrigin.x,
+                            y: camera.activeLens == .wide ? 0 : insetOrigin.y)
                     .zIndex(camera.activeLens == .wide ? 0 : 1)
                 CameraPreview(session: camera.session, previewLayer: camera.ultraWidePreviewLayer)
                     .id("ultra-\(camera.sessionGeneration)")
-                    .frame(width: camera.activeLens == .ultraWide ? geo.size.width : pipSize.width,
-                           height: camera.activeLens == .ultraWide ? geo.size.height : pipSize.height)
-                    .offset(x: camera.activeLens == .ultraWide ? 0 : pipOrigin.x,
-                            y: camera.activeLens == .ultraWide ? 0 : pipOrigin.y)
+                    .frame(width: camera.activeLens == .ultraWide ? geo.size.width : insetSize.width,
+                           height: camera.activeLens == .ultraWide ? geo.size.height : insetSize.height)
+                    .offset(x: camera.activeLens == .ultraWide ? 0 : insetOrigin.x,
+                            y: camera.activeLens == .ultraWide ? 0 : insetOrigin.y)
                     .zIndex(camera.activeLens == .ultraWide ? 0 : 1)
-                // 画中画边框 + 标签 + 点按切换
+                // 第二路小图边框 + 标签 + 点按切换主摄
                 ZStack(alignment: .bottomLeading) {
                     Color.clear
-                    Text(camera.activeLens == .wide ? "超广角 · 点按切换主摄" : "广角 · 点按切换主摄")
+                    Text(camera.activeLens == .wide ? "超广角" : "广角")
                         .font(.caption2.bold())
-                        .padding(.horizontal, 6).padding(.vertical, 3)
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 5).padding(.vertical, 2)
                         .background(.black.opacity(0.55))
                         .cornerRadius(4)
-                        .padding(6)
+                        .padding(4)
                 }
-                .frame(width: pipSize.width, height: pipSize.height)
-                .overlay(RoundedRectangle(cornerRadius: 10)
-                    .stroke(.white.opacity(0.5), lineWidth: 1))
-                .offset(x: pipOrigin.x, y: pipOrigin.y)
+                .frame(width: insetSize.width, height: insetSize.height)
+                .overlay(RoundedRectangle(cornerRadius: 8)
+                    .stroke(.white.opacity(0.6), lineWidth: 1))
+                .offset(x: insetOrigin.x, y: insetOrigin.y)
                 .zIndex(2)
                 .contentShape(Rectangle())
                 .onTapGesture { camera.swapActiveLens() }
@@ -198,162 +420,167 @@ struct ContentView: View {
         }
     }
 
-    private var speedBadge: some View {
-        VStack {
-            Spacer()
-            HStack {
-                Spacer()
-                VStack(spacing: 0) {
-                    Text(location.speedKmh.map { String(format: "%.0f", $0) } ?? "--")
-                        .font(.system(size: 44, weight: .bold, design: .rounded))
-                    Text("km/h").font(.caption).foregroundColor(.secondary)
-                }
-                .padding(10)
-                .background(.black.opacity(0.45))
-                .cornerRadius(12)
-                .padding(12)
-            }
-        }
-    }
-
     private func placeholder(_ text: String) -> some View {
         VStack(spacing: 8) {
-            Image(systemName: "video.slash").font(.largeTitle)
+            Image(systemName: "video.slash").font(.title2)
             Text(text)
-                .font(.subheadline).multilineTextAlignment(.center)
+                .font(.caption).multilineTextAlignment(.center)
         }
-        .foregroundColor(.secondary).padding()
+        .foregroundColor(.white.opacity(0.75)).padding(8)
     }
 
-    // MARK: - 底部控制栏
+    // MARK: - 底部按钮（两排药丸，录制/锁定一屏可见）
 
     private var bottomBar: some View {
-        HStack(spacing: 14) {
-            // 录制按钮
-            Button {
-                camera.toggleRecording()
-            } label: {
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(camera.isRecording ? Color.red : Color.white)
-                        .frame(width: 16, height: 16)
-                    Text(camera.isRecording
-                         ? "录制中 \(formatTime(camera.recordingSeconds))"
-                         : "开始录制")
-                        .font(.headline)
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                // 录制
+                Button {
+                    camera.toggleRecording()
+                } label: {
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(camera.isRecording ? Color.red : ink)
+                            .frame(width: 15, height: 15)
+                        Text(camera.isRecording
+                             ? "录制中 \(formatTime(camera.recordingSeconds))"
+                             : "开始录制")
+                            .font(.headline)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 13)
+                    .background(camera.isRecording
+                                ? Color.red.opacity(0.22) : .white.opacity(0.72))
+                    .cornerRadius(26)
                 }
-                .padding(.horizontal, 18).padding(.vertical, 12)
-                .background(camera.isRecording ? Color.red.opacity(0.25) : Color.white.opacity(0.15))
-                .cornerRadius(24)
-            }
-            .foregroundColor(.white)
+                .foregroundColor(camera.isRecording ? .red : ink)
 
-            // 紧急锁定
-            Button {
-                camera.lockCurrentSegment()
-            } label: {
-                Label("紧急锁定", systemImage: "lock.fill")
-                    .padding(.horizontal, 14).padding(.vertical, 12)
-                    .background(Color.yellow.opacity(0.25))
-                    .cornerRadius(24)
-            }
-            .foregroundColor(.yellow)
-            .disabled(!camera.isRecording)
-            .opacity(camera.isRecording ? 1 : 0.4)
+                // 紧急锁定
+                Button {
+                    camera.lockCurrentSegment()
+                } label: {
+                    Label("紧急锁定", systemImage: "lock.fill")
+                        .font(.subheadline.bold())
+                        .lineLimit(1)
+                        .padding(.horizontal, 14).padding(.vertical, 13)
+                        .background(Color.yellow.opacity(0.45))
+                        .cornerRadius(26)
+                }
+                .foregroundColor(Color(red: 0.45, green: 0.32, blue: 0.0))
+                .disabled(!camera.isRecording)
+                .opacity(camera.isRecording ? 1 : 0.45)
 
-            // 分段时长
-            Picker("分段", selection: $camera.segmentMinutes) {
-                Text("1分钟").tag(1)
-                Text("2分钟").tag(2)
-                Text("3分钟").tag(3)
-            }
-            .pickerStyle(.segmented)
-            .frame(width: 170)
-
-            // LiDAR 开关
-            modeToggle(
-                title: camera.lidarSupported ? "LiDAR" : "LiDAR 不支持",
-                systemImage: "dot.radiowaves.left.and.right",
-                isOn: camera.lidarEnabled,
-                enabled: camera.lidarSupported
-            ) {
-                camera.setLiDAREnabled(!camera.lidarEnabled)
+                // 片段
+                Button {
+                    showClips = true
+                } label: {
+                    Label("片段 (\(camera.clips.count))", systemImage: "film.stack")
+                        .font(.subheadline.bold())
+                        .lineLimit(1)
+                        .padding(.horizontal, 14).padding(.vertical, 13)
+                        .background(.white.opacity(0.72))
+                        .cornerRadius(26)
+                }
+                .foregroundColor(ink)
             }
 
-            // 多摄开关
-            modeToggle(
-                title: camera.multiCamSupported ? "多摄" : "多摄不支持",
-                systemImage: "camera.on.rectangle",
-                isOn: camera.multiCamEnabled,
-                enabled: camera.multiCamSupported
-            ) {
-                camera.setMultiCamEnabled(!camera.multiCamEnabled)
-            }
-
-            // 识别模型切换（n 快 / s 更准 / m 最准最慢，即时生效并记忆）
-            Menu {
-                ForEach(DetectionModel.allCases) { model in
-                    Button {
-                        selectedModel = model
-                        camera.detector.switchModel(model)
-                    } label: {
-                        if model == selectedModel {
-                            Label("\(model.displayName) · \(model.note)", systemImage: "checkmark")
-                        } else {
-                            Text("\(model.displayName) · \(model.note)")
+            HStack(spacing: 6) {
+                // 分段时长（循环录制 1/2/3 分钟）
+                Menu {
+                    ForEach([1, 2, 3], id: \.self) { minutes in
+                        Button {
+                            camera.segmentMinutes = minutes
+                        } label: {
+                            if camera.segmentMinutes == minutes {
+                                Label("\(minutes)分钟", systemImage: "checkmark")
+                            } else {
+                                Text("\(minutes)分钟")
+                            }
                         }
                     }
+                } label: {
+                    compactLabel("\(camera.segmentMinutes)分钟", systemImage: "timer", isOn: false)
                 }
-            } label: {
-                Label("模型 \(selectedModel.displayName.replacingOccurrences(of: "YOLOv8", with: ""))",
-                      systemImage: "brain")
-                    .font(.subheadline.bold())
-                    .padding(.horizontal, 12).padding(.vertical, 10)
-                    .background(Color.white.opacity(0.12))
-                    .cornerRadius(24)
-            }
-            .foregroundColor(.white)
+                .foregroundColor(ink)
 
-            // 前车过近提示音开关（默认开，记忆选择）
-            modeToggle(
-                title: "提示音",
-                systemImage: collisionAlert.soundEnabled ? "bell.fill" : "bell.slash.fill",
-                isOn: collisionAlert.soundEnabled,
-                enabled: true
-            ) {
-                collisionAlert.soundEnabled.toggle()
-            }
+                // LiDAR 开关
+                compactToggle(
+                    title: camera.lidarSupported ? "LiDAR" : "LiDAR不支持",
+                    systemImage: "dot.radiowaves.left.and.right",
+                    isOn: camera.lidarEnabled,
+                    enabled: camera.lidarSupported
+                ) {
+                    camera.setLiDAREnabled(!camera.lidarEnabled)
+                }
 
-            Spacer()
+                // 多摄开关
+                compactToggle(
+                    title: camera.multiCamSupported ? "多摄" : "多摄不支持",
+                    systemImage: "camera.on.rectangle",
+                    isOn: camera.multiCamEnabled,
+                    enabled: camera.multiCamSupported
+                ) {
+                    camera.setMultiCamEnabled(!camera.multiCamEnabled)
+                }
 
-            Button {
-                showClips = true
-            } label: {
-                Label("片段 (\(camera.clips.count))", systemImage: "film.stack")
-                    .padding(.horizontal, 14).padding(.vertical, 12)
-                    .background(Color.white.opacity(0.15))
-                    .cornerRadius(24)
+                // 识别模型切换（n 快 / s 更准 / m 最准最慢，即时生效并记忆）
+                Menu {
+                    ForEach(DetectionModel.allCases) { model in
+                        Button {
+                            selectedModel = model
+                            camera.detector.switchModel(model)
+                        } label: {
+                            if model == selectedModel {
+                                Label("\(model.displayName) · \(model.note)", systemImage: "checkmark")
+                            } else {
+                                Text("\(model.displayName) · \(model.note)")
+                            }
+                        }
+                    }
+                } label: {
+                    compactLabel("模型\(selectedModel.displayName.replacingOccurrences(of: "YOLOv8", with: ""))",
+                                 systemImage: "brain", isOn: false)
+                }
+                .foregroundColor(ink)
+
+                // 前车过近提示音开关（默认开，记忆选择）
+                compactToggle(
+                    title: "提示音",
+                    systemImage: collisionAlert.soundEnabled ? "bell.fill" : "bell.slash.fill",
+                    isOn: collisionAlert.soundEnabled,
+                    enabled: true
+                ) {
+                    collisionAlert.soundEnabled.toggle()
+                }
             }
-            .foregroundColor(.white)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(Color(red: 0.07, green: 0.08, blue: 0.11))
+        .padding(10)
+        .background(.white.opacity(0.42))
+        .cornerRadius(24)
+        .shadow(color: .black.opacity(0.12), radius: 10, y: 3)
     }
 
-    private func modeToggle(title: String, systemImage: String,
-                            isOn: Bool, enabled: Bool,
-                            action: @escaping () -> Void) -> some View {
+    private func compactLabel(_ title: String, systemImage: String, isOn: Bool) -> some View {
+        Label(title, systemImage: systemImage)
+            .font(.caption.bold())
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 10)
+            .background(isOn ? Color.cyan.opacity(0.45) : .white.opacity(0.72))
+            .cornerRadius(20)
+    }
+
+    private func compactToggle(title: String, systemImage: String,
+                               isOn: Bool, enabled: Bool,
+                               action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Label(title, systemImage: systemImage)
-                .font(.subheadline.bold())
-                .padding(.horizontal, 12).padding(.vertical, 10)
-                .background(isOn ? Color.cyan.opacity(0.35) : Color.white.opacity(0.12))
-                .cornerRadius(24)
+            compactLabel(title, systemImage: systemImage, isOn: isOn)
         }
-        .foregroundColor(isOn ? .cyan : .white)
+        .foregroundColor(isOn ? Color(red: 0.0, green: 0.35, blue: 0.55) : ink)
         .disabled(!enabled)
-        .opacity(enabled ? 1 : 0.35)
+        .opacity(enabled ? 1 : 0.4)
     }
 
     private func formatTime(_ seconds: Double) -> String {

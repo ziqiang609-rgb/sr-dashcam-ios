@@ -182,13 +182,14 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     private func updateDetectorFOV() {
-        // 超广角视野更大，SR 感知范围更宽；距离估算焦距随之变化
+        // 竖屏：传感器长边竖直，横/纵视场角与横屏对调（广角横55/纵70、超广角横85/纵107）。
+        // 超广角视野更大，SR 感知范围更宽；距离估算焦距随垂直视场角变化。
         if multiCamEnabled, activeLens == .ultraWide {
-            detector.horizontalFOVDegrees = 107
-            detector.verticalFOVDegrees = 85
+            detector.horizontalFOVDegrees = 85
+            detector.verticalFOVDegrees = 107
         } else {
-            detector.horizontalFOVDegrees = 70
-            detector.verticalFOVDegrees = 55
+            detector.horizontalFOVDegrees = 55
+            detector.verticalFOVDegrees = 70
         }
     }
 
@@ -230,6 +231,7 @@ final class CameraManager: NSObject, ObservableObject {
     private func configureSingleCam() -> Bool {
         let newSession = AVCaptureSession()
         newSession.beginConfiguration()
+        // 预设仍是 1280x720 档位，连接设为 portrait 后输出帧为竖屏 720x1280
         newSession.sessionPreset = .hd1280x720
         guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
               let input = try? AVCaptureDeviceInput(device: device),
@@ -244,7 +246,7 @@ final class CameraManager: NSObject, ObservableObject {
             newSession.addOutput(output)
         }
         if let connection = output.connection(with: .video) {
-            connection.videoOrientation = .landscapeRight
+            connection.videoOrientation = .portrait
             if connection.isVideoStabilizationSupported {
                 connection.preferredVideoStabilizationMode = .auto
             }
@@ -283,7 +285,8 @@ final class CameraManager: NSObject, ObservableObject {
             return configureSingleCam()
         }
 
-        // 为每颗摄像头选一个支持多摄的 720p 左右格式
+        // 为每颗摄像头选一个支持多摄的 720p 左右格式（格式尺寸是传感器原生横向
+        // 1280x720，连接设为 portrait 后输出帧转正为竖屏 720x1280）
         for device in [wideDevice, ultraDevice] {
             if let format = device.formats.first(where: { format in
                 guard format.isMultiCamSupported else { return false }
@@ -331,7 +334,7 @@ final class CameraManager: NSObject, ObservableObject {
         let wideConnection = AVCaptureConnection(inputPorts: [widePort], output: wideOut)
         let ultraConnection = AVCaptureConnection(inputPorts: [ultraPort], output: ultraOut)
         for connection in [wideConnection, ultraConnection] {
-            connection.videoOrientation = .landscapeRight
+            connection.videoOrientation = .portrait
             if connection.isVideoStabilizationSupported {
                 connection.preferredVideoStabilizationMode = .auto
             }
@@ -344,7 +347,7 @@ final class CameraManager: NSObject, ObservableObject {
         wideLayer.videoGravity = .resizeAspectFill
         let widePreviewConnection = AVCaptureConnection(inputPort: widePort,
                                                         videoPreviewLayer: wideLayer)
-        widePreviewConnection.videoOrientation = .landscapeRight
+        widePreviewConnection.videoOrientation = .portrait
         if multiSession.canAddConnection(widePreviewConnection) {
             multiSession.addConnection(widePreviewConnection)
         }
@@ -352,7 +355,7 @@ final class CameraManager: NSObject, ObservableObject {
         ultraLayer.videoGravity = .resizeAspectFill
         let ultraPreviewConnection = AVCaptureConnection(inputPort: ultraPort,
                                                          videoPreviewLayer: ultraLayer)
-        ultraPreviewConnection.videoOrientation = .landscapeRight
+        ultraPreviewConnection.videoOrientation = .portrait
         if multiSession.canAddConnection(ultraPreviewConnection) {
             multiSession.addConnection(ultraPreviewConnection)
         }
@@ -595,8 +598,10 @@ final class CameraManager: NSObject, ObservableObject {
         let uiImage = renderer.image { ctx in
             UIColor.black.withAlphaComponent(0.45).setFill()
             ctx.fill(CGRect(origin: .zero, size: size))
+            // 竖屏帧宽 720，水印字号相应减小，避免时间+车速+坐标一行溢出
+            let fontSize: CGFloat = width >= 1000 ? 26 : 19
             let attrs: [NSAttributedString.Key: Any] = [
-                .font: UIFont.monospacedSystemFont(ofSize: 26, weight: .semibold),
+                .font: UIFont.monospacedSystemFont(ofSize: fontSize, weight: .semibold),
                 .foregroundColor: UIColor.white
             ]
             (text as NSString).draw(at: CGPoint(x: 16, y: 8), withAttributes: attrs)

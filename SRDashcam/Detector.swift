@@ -80,9 +80,11 @@ final class Detector {
     }
     private var tracks: [Track] = []
     private let requiredHits = 3
-    /// 当前主摄视场角（度）：广角约 70/55，超广角约 107/85，切换镜头时由 CameraManager 更新
-    var horizontalFOVDegrees: Double = 70
-    var verticalFOVDegrees: Double = 55
+    /// 当前主摄视场角（度，竖屏）：手机竖放时传感器长边竖直，横/纵视场角与横屏对调——
+    /// 广角约横 55 / 纵 70，超广角约横 85 / 纵 107，切换镜头时由 CameraManager 更新。
+    /// 方位角用水平视场角、距离估算焦距用垂直视场角，两者不可写反。
+    var horizontalFOVDegrees: Double = 55
+    var verticalFOVDegrees: Double = 70
 
     var onDetections: (([Detection]) -> Void)?
     var onStateChange: ((State) -> Void)?
@@ -140,7 +142,7 @@ final class Detector {
                       userInfo: [NSLocalizedDescriptionKey: "app 包内没有 \(name) 模型文件"])
     }
 
-    /// 喂一帧摄像头画面（BGRA pixel buffer，横屏）
+    /// 喂一帧摄像头画面（BGRA pixel buffer，竖屏 720x1280，方向已由采集连接转正）
     func process(pixelBuffer: CVPixelBuffer) {
         let now = Date()
         guard now.timeIntervalSince(lastRun) >= minInterval else { return }
@@ -159,7 +161,7 @@ final class Detector {
         }
     }
 
-    private var currentImageSize: CGSize = CGSize(width: 1280, height: 720)
+    private var currentImageSize: CGSize = CGSize(width: 720, height: 1280)
 
     private func handle(results: [VNObservation]?) {
         guard let results else { return }

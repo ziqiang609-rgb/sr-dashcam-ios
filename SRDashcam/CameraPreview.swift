@@ -17,7 +17,7 @@ struct CameraPreview: UIViewRepresentable {
             view.previewLayer.videoGravity = .resizeAspectFill
             view.previewLayer.session = session
             if let connection = view.previewLayer.connection {
-                connection.videoOrientation = .landscapeRight
+                connection.videoOrientation = .portrait  // 2.2 竖屏：预览与竖屏界面同向
             }
         }
         return view
@@ -52,8 +52,8 @@ struct CameraPreview: UIViewRepresentable {
 /// 检测框叠加层（按画面填充裁剪方式映射归一化坐标）
 struct DetectionOverlay: View {
     let detections: [Detection]
-    /// 摄像头画面宽高比（16:9）
-    var aspect: CGFloat = 16.0 / 9.0
+    /// 摄像头画面宽高比（竖屏 9:16，与采集帧 720x1280 一致）
+    var aspect: CGFloat = 9.0 / 16.0
 
     var body: some View {
         GeometryReader { geo in
@@ -91,7 +91,7 @@ struct DetectionOverlay: View {
     private func distanceText(_ det: Detection) -> String {
         switch det.distanceSource {
         case .lidar:
-            return String(format: "%.1fm LiDAR", det.distance)
+            return String(format: "%.1fm LiDAR实测", det.distance)
         case .estimated:
             return "\(Int(det.distance))m 估算"
         }
