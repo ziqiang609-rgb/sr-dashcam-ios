@@ -1,6 +1,13 @@
 # SR行车记录仪（iOS 原生，侧载自用）
 
-手机竖屏架在中控台上用的 SR 实时感知 + 行车记录仪。当前版本 **2.2**。
+手机竖屏架在中控台上用的 SR 实时感知 + 行车记录仪。当前版本 **2.3**。
+
+## 2.3 更新（天神之眼风味 + 车道线检测 + 车机发送）
+
+- 界面改深色天神之眼风味：深色背景、银蓝本车在下方中央、顶部中央「SR 感知中」徽章（带 v2.3）、大号 GPS 车速、深色参数卡；周边车辆仍按真实检测位置落点。
+- **新增车道线检测**（经典 CV，无模型）：帧降采样灰度后逐行扫描亮峰、左右直线投票拟合 + 几何校验，约每 250ms 一次、独立队列不阻塞检测/录制。检出的车道线向远处收拢、蓝色引导带位于车道中央；检不出不画假线，界面如实显示「车道线未检出 / 单侧 / 已识别」。夜间、标线磨损、弯道、前车遮挡时可能检不出或只检出单侧。
+- **新增车机发送模式**（手机算力、车机显示）：底部「车机发送」开关 + 设置里填服务器地址（存 UserDefaults，默认未配置）；开启后 POST startsession 拿配对码（界面大字显示），约每 400ms POST pushframe 推送感知帧（车速/模型/推理耗时/目标 lat·fwd·dist/车道线 m·b·conf），停止时 POST stopsession。发送状态与失败原因如实显示。车道线 m/b 按 720x1280 图像像素坐标换算，**未经网页端实测验证**。
+- 保留全部既有功能：模型切换、LiDAR/多摄、循环录制、紧急锁定、水印、过近提示音。
 
 ## 2.2 更新（openpilot 风格竖屏界面）
 
@@ -76,7 +83,9 @@ open SRDashcam.xcodeproj
 - `SRDashcam/CameraManager.swift` — 摄像头会话（单摄/多摄/LiDAR 模式切换）、循环分段录制、水印烧录、片段管理、距离融合
 - `SRDashcam/LiDARManager.swift` — ARKit sceneDepth 深度采样、capturedImage 帧转换
 - `SRDashcam/Detector.swift` — YOLOv8 n/s/m 切换加载、原始输出解码、NMS、距离/方位估算
+- `SRDashcam/LaneDetector.swift` — 车道线经典 CV（降采样灰度+亮峰扫描+直线拟合+几何校验）
+- `SRDashcam/Sender.swift` — 车机发送（startsession/pushframe/stopsession，配对码+节流推送）
 - `SRDashcam/LocationManager.swift` — GPS 车速与水印文本
 - `SRDashcam/CollisionAlert.swift` — 前车过近分级预警（时距 + TTC）与蜂鸣合成
 - `SRDashcam/ClipsView.swift` — 片段列表、回放、存相册、分享
-- `project.yml` — XcodeGen 配置（iOS 16+，竖屏，版本 2.2，权限说明中文）
+- `project.yml` — XcodeGen 配置（iOS 16+，竖屏，版本 2.3，权限说明中文）
