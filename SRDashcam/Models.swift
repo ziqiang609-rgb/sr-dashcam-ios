@@ -45,6 +45,36 @@ struct Detection: Identifiable {
     }
 }
 
+/// 一条拟合出的车道线（归一化图像坐标，左上原点，x 为 0...1）。
+/// nearX = 近端（图像底部 y=1.0 处）的 x，farX = 远端（y=0.45 处）的 x；
+/// confidence 为拟合内点占比换算的 0...1 置信度（经典 CV 估计，非模型概率）。
+struct LaneLine: Equatable {
+    let nearX: Double
+    let farX: Double
+    let confidence: Double
+}
+
+/// 一帧的车道线检测结果。检不出就是 nil，不填充假线；
+/// 界面与发送模式都按 left/right 是否为 nil 如实呈现。
+struct LaneLines: Equatable {
+    var left: LaneLine?
+    var right: LaneLine?
+
+    static let none = LaneLines(left: nil, right: nil)
+
+    var isEmpty: Bool { left == nil && right == nil }
+
+    /// 界面状态文案：未检出 / 单侧（左或右）/ 已识别
+    var statusText: String {
+        switch (left != nil, right != nil) {
+        case (true, true): return "车道线已识别"
+        case (true, false): return "车道线单侧（左）"
+        case (false, true): return "车道线单侧（右）"
+        case (false, false): return "车道线未检出"
+        }
+    }
+}
+
 /// COCO 类别中我们关心的交通目标
 enum TrafficClass {
     static let names: [Int: String] = [

@@ -87,6 +87,15 @@ final class Detector {
     var verticalFOVDegrees: Double = 70
 
     var onDetections: (([Detection]) -> Void)?
+    /// 车道线结果（经典 CV，见 LaneDetector）；检不出时两侧为 nil，不画假线
+    var onLaneLines: ((LaneLines) -> Void)?
+    private let laneDetector = LaneDetector()
+    private let laneQueue = DispatchQueue(label: "detector.lane", qos: .utility)
+    private var laneBusy = false
+    private let laneLock = NSLock()  // 保护 laneBusy（帧管线线程置位、laneQueue 清除）
+    private var lastLaneRun = Date.distantPast
+    /// 车道线检测节流：约每 250ms 一次（独立队列，不阻塞 YOLO 推理与录制）
+    var laneMinInterval: TimeInterval = 0.25
     var onStateChange: ((State) -> Void)?
     /// 每帧推理统计：当前模型、推理耗时（毫秒）、本帧检出数（过滤后显示数）
     var onStats: ((DetectionModel, Double, Int) -> Void)?
@@ -145,6 +154,7 @@ final class Detector {
     /// 喂一帧摄像头画面（BGRA pixel buffer，竖屏 720x1280，方向已由采集连接转正）
     func process(pixelBuffer: CVPixelBuffer) {
         let now = Date()
+        processLaneIfDue(pixelBuffer: pixelBuffer, now: now)
         guard now.timeIntervalSince(lastRun) >= minInterval else { return }
         queue.async { [weak self] in
             // 切换模型加载期间帧会排队，过期帧直接丢，避免用旧画面推理
@@ -158,6 +168,26 @@ final class Detector {
             self.inferenceStart = Date()
             try? handler.perform([request])
             self.busy = false
+        }
+    }
+
+    /// 车道线检测入口：与 YOLO 共用同一帧流（三模式 ingestFrame），
+    /// 独立节流 + 独立队列；上一帧未算完直接丢帧，不排队积压。
+    /// lastLaneRun 只在帧管线线程（writerQueue）读写，laneBusy 由 laneLock 保护。
+    private func processLaneIfDue(pixelBuffer: CVPixelBuffer, now: Date) {
+        guard now.timeIntervalSince(lastLaneRun) >= laneMinInterval else { return }
+        laneLock.lock()
+        if laneBusy { laneLock.unlock(); return }
+        laneBusy = true
+        laneLock.unlock()
+        lastLaneRun = now
+        laneQueue.async { [weak self] in
+            guard let self else { return }
+            let lanes = self.laneDetector.process(pixelBuffer: pixelBuffer)
+            self.laneLock.lock()
+            self.laneBusy = false
+            self.laneLock.unlock()
+            DispatchQueue.main.async { self.onLaneLines?(lanes) }
         }
     }
 

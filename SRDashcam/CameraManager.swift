@@ -22,6 +22,8 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var interruptedMessage: String?
     /// 已融合距离来源的检测结果（LiDAR 实测优先）
     @Published var detections: [Detection] = []
+    /// 车道线检测结果（经典 CV）；检不出两侧为 nil，界面如实显示未检出/单侧
+    @Published var laneLines: LaneLines = .none
 
     /// 分段时长（分钟），1/2/3 可选
     @Published var segmentMinutes: Int = 2
@@ -100,6 +102,9 @@ final class CameraManager: NSObject, ObservableObject {
                 }
             }
             self.detections = enriched
+        }
+        detector.onLaneLines = { [weak self] lanes in
+            self?.laneLines = lanes
         }
         lidar.onFrame = { [weak self] buffer, time in
             // 已在 writerQueue 上（LiDARManager.delegateQueue）
