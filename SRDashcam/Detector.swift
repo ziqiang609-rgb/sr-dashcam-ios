@@ -80,11 +80,13 @@ final class Detector {
     }
     private var tracks: [Track] = []
     private let requiredHits = 3
-    /// 当前主摄视场角（度，竖屏）：手机竖放时传感器长边竖直，横/纵视场角与横屏对调——
-    /// 广角约横 55 / 纵 70，超广角约横 85 / 纵 107，切换镜头时由 CameraManager 更新。
+    /// 当前主摄视场角（度，2.5 横屏）：手机横放时传感器长边水平——
+    /// 广角约横 70 / 纵 55，超广角约横 107 / 纵 85，切换镜头时由 CameraManager 更新。
     /// 方位角用水平视场角、距离估算焦距用垂直视场角，两者不可写反。
-    var horizontalFOVDegrees: Double = 55
-    var verticalFOVDegrees: Double = 70
+    /// 注：帧为 16:9 中心裁剪（传感器 4:3 裁上下），纵向有效视场比整传感器更窄，
+    /// 上述数值是沿用既有近似，未经真机标定，距离仍只是估算。
+    var horizontalFOVDegrees: Double = 70
+    var verticalFOVDegrees: Double = 55
 
     var onDetections: (([Detection]) -> Void)?
     /// 车道线结果（经典 CV，见 LaneDetector）；检不出时两侧为 nil，不画假线
@@ -151,7 +153,7 @@ final class Detector {
                       userInfo: [NSLocalizedDescriptionKey: "app 包内没有 \(name) 模型文件"])
     }
 
-    /// 喂一帧摄像头画面（BGRA pixel buffer，竖屏 720x1280，方向已由采集连接转正）
+    /// 喂一帧摄像头画面（BGRA pixel buffer，横屏 1280x720，方向已由采集连接转正）
     func process(pixelBuffer: CVPixelBuffer) {
         let now = Date()
         processLaneIfDue(pixelBuffer: pixelBuffer, now: now)
@@ -191,7 +193,7 @@ final class Detector {
         }
     }
 
-    private var currentImageSize: CGSize = CGSize(width: 720, height: 1280)
+    private var currentImageSize: CGSize = CGSize(width: 1280, height: 720)
 
     private func handle(results: [VNObservation]?) {
         guard let results else { return }

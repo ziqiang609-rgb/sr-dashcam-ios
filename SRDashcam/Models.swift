@@ -36,6 +36,18 @@ struct Detection: Identifiable {
     /// 是否在本车道内（横向偏移小于约 1.8m）
     var inOwnLane: Bool { abs(srPoint.x) < 1.8 }
 
+    /// AR 标签用类型名（2.5，如「轿车·19km/h·20m」）；与 label 同源，
+    /// 仅汽车在标签里称轿车。无通用交通标识识别，不会出现标识类标签。
+    var arLabel: String {
+        switch classId {
+        case 2: return "轿车"
+        default: return label
+        }
+    }
+
+    /// 是否车辆类（汽车/摩托/公交/货车）
+    var isVehicle: Bool { [2, 3, 5, 7].contains(classId) }
+
     enum Threat { case normal, warn, danger }
     var threat: Threat {
         guard inOwnLane else { return .normal }

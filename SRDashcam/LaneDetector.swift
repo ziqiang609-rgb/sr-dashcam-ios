@@ -13,7 +13,7 @@ import CoreVideo
 /// 前车占满车道时容易检不出或只检出单侧——这是如实状态，不是故障。
 /// 本类只在自己的串行队列上被调用（见 Detector），内部状态无需加锁。
 final class LaneDetector {
-    /// 降采样宽度（像素）；高度按帧宽高比推算（竖屏 720x1280 → 160x284）
+    /// 降采样宽度（像素）；高度按帧宽高比推算（2.5 横屏 1280x720 → 160x90）
     private let targetWidth = 160
     /// ROI 纵向范围（归一化 y）：远端取 0.45 与 LaneLine.farX 定义一致
     private let roiTopY = 0.48
@@ -153,10 +153,11 @@ final class LaneDetector {
     /// 左线近端在左、远端靠中 → a<0；右线 a>0。斜率范围与几何范围校验见下。
     private func fitSide(points: [Point], isLeft: Bool) -> LaneLine? {
         guard points.count >= 8 else { return nil }
-        // 投票：a 步长 0.05、b 步长 0.02，统计容差 0.02 内的点数
+        // 投票：a 步长 0.05、b 步长 0.02，统计容差 0.02 内的点数。
+        // 2.5 横屏水平视野更宽，近端线更靠画面边缘，斜率量级比竖屏大，放宽到 1.50。
         let slopeRange: [Double] = isLeft
-            ? stride(from: -1.20, through: -0.08, by: 0.05).map { $0 }
-            : stride(from: 0.08, through: 1.20, by: 0.05).map { $0 }
+            ? stride(from: -1.50, through: -0.08, by: 0.05).map { $0 }
+            : stride(from: 0.08, through: 1.50, by: 0.05).map { $0 }
         var best: (a: Double, b: Double, votes: Int)?
         for a in slopeRange {
             // 对该斜率，统计 b = x - a·y 的直方图
@@ -191,15 +192,16 @@ final class LaneDetector {
         let a = numerator / denominator
         let b = meanX - a * meanY
         // 斜率方向与量级校验（重拟合后仍须成立）
-        if isLeft { guard a < -0.05, a > -1.35 else { return nil } }
-        else { guard a > 0.05, a < 1.35 else { return nil } }
+        if isLeft { guard a < -0.05, a > -1.65 else { return nil } }
+        else { guard a > 0.05, a < 1.65 else { return nil } }
         let nearX = a * 1.0 + b        // y=1.0（图像底部）
         let farX = a * 0.45 + b        // y=0.45（远端）
         // 近/远端位置校验：左线应在左半区、右线在右半区，远端向中收拢
+        // 横屏近端线可贴近甚至略出画面左右缘，故 nearX 范围比竖屏放宽
         if isLeft {
-            guard nearX > -0.08, nearX < 0.50, farX > 0.08, farX < 0.54 else { return nil }
+            guard nearX > -0.15, nearX < 0.50, farX > 0.05, farX < 0.54 else { return nil }
         } else {
-            guard nearX > 0.50, nearX < 1.08, farX > 0.46, farX < 0.92 else { return nil }
+            guard nearX > 0.50, nearX < 1.15, farX > 0.46, farX < 0.95 else { return nil }
         }
         // 置信度：内点数相对扫描行数（约 25 行）的占比，封顶 0.95
         let confidence = min(0.95, Double(inliers.count) / 25.0)
@@ -211,8 +213,8 @@ final class LaneDetector {
         let nearGap = right.nearX - left.nearX
         let farGap = right.farX - left.farX
         let farCenter = (left.farX + right.farX) / 2
-        return nearGap > 0.30 && nearGap < 1.15
-            && farGap > 0.02 && farGap < 0.50
+        return nearGap > 0.30 && nearGap < 1.32
+            && farGap > 0.02 && farGap < 0.55
             && abs(farCenter - 0.5) < 0.20
     }
 }

@@ -229,3 +229,93 @@ private final class Beeper {
         }
     }
 }
+
+/// 逐目标对方车速估算（2.5 AR 标签「轿车·19km/h·20m」用）。
+///
+/// 原理与前车速估算相同：对方纵向车速 ≈ 本车 GPS 车速 − 距离变化率
+/// （接近速度）。跨帧按「同类别 + 框中心接近」匹配同一目标，
+/// 接近速度指数平滑；采信样本 <4、无 GPS 车速、样本过期或结果
+/// 明显不合理时不给值（界面显示 --），绝不编造。
+/// 局限：只反映纵向分量，侧方/横穿目标（行人、并线车）的数值
+/// 只是径向近似；距离本身为单目估算（LiDAR 近距实测除外）时
+/// 车速估算同样粗糙，界面图例已注明「估算」。
+/// 交通灯为固定物，不估算车速（标签显示 --）。
+final class TargetSpeedEstimator: ObservableObject {
+    /// 当前帧各检测（按 Detection.id）的对方车速估算 km/h；缺失即算不出
+    @Published private(set) var estimates: [UUID: Double] = [:]
+
+    private struct Track {
+        var classId: Int
+        var box: CGRect
+        var distance: Double
+        var lastSeen: Date
+        var closingSpeed: Double = 0  // m/s，平滑后的接近速度（正=在接近）
+        var validSamples: Int = 0
+        var lastSampleAt: Date?
+    }
+    private var tracks: [Track] = []
+
+    /// 每帧新检测到达时调用（主线程）。speedKmh 为本车 GPS 车速，nil=无定位。
+    func update(detections: [Detection], speedKmh: Double?) {
+        let now = Date()
+        var matched = Set<Int>()
+        var result: [UUID: Double] = [:]
+
+        for det in detections {
+            // 匹配上一帧同类别、中心最接近的轨迹（横屏归一化坐标，阈值 0.15）
+            var bestIdx: Int? = nil
+            var bestDist = Double.greatestFiniteMagnitude
+            for (i, track) in tracks.enumerated()
+            where track.classId == det.classId && !matched.contains(i) {
+                let dx = Double(track.box.midX - det.box.midX)
+                let dy = Double(track.box.midY - det.box.midY)
+                let d = (dx * dx + dy * dy).squareRoot()
+                if d < bestDist { bestDist = d; bestIdx = i }
+            }
+
+            let idx: Int
+            if let i = bestIdx, bestDist < 0.15 {
+                idx = i
+                let dt = now.timeIntervalSince(tracks[i].lastSeen)
+                if dt > 0.03, dt < 1.0 {
+                    let instant = (tracks[i].distance - det.distance) / dt
+                    if abs(instant) < 25 {
+                        tracks[i].closingSpeed = tracks[i].closingSpeed * 0.6 + instant * 0.4
+                        tracks[i].validSamples += 1
+                        tracks[i].lastSampleAt = now
+                    } else {
+                        // 距离跳变（换目标/误检）：旧样本作废，重新积累
+                        tracks[i].closingSpeed = 0
+                        tracks[i].validSamples = 0
+                        tracks[i].lastSampleAt = nil
+                    }
+                }
+                tracks[i].box = det.box
+                tracks[i].distance = det.distance
+                tracks[i].lastSeen = now
+            } else {
+                tracks.append(Track(classId: det.classId, box: det.box,
+                                    distance: det.distance, lastSeen: now))
+                idx = tracks.count - 1
+            }
+            matched.insert(idx)
+
+            // 交通灯固定物不估速；其余目标满足门槛才给估算值
+            let track = tracks[idx]
+            if det.classId != 9,
+               let speedKmh,
+               track.validSamples >= 4,
+               let lastSample = track.lastSampleAt,
+               now.timeIntervalSince(lastSample) < 1.5 {
+                let estimate = speedKmh - track.closingSpeed * 3.6
+                if estimate >= -5, estimate <= speedKmh + 60 {
+                    result[det.id] = max(estimate, 0)
+                }
+            }
+        }
+
+        // 清理消失超过 1.5 秒的轨迹，避免旧轨迹误配新目标
+        tracks.removeAll { now.timeIntervalSince($0.lastSeen) > 1.5 }
+        estimates = result
+    }
+}

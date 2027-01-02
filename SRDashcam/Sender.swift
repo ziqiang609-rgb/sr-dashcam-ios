@@ -297,19 +297,19 @@ final class FrameSender: ObservableObject {
     }
 
     /// 车道线换算成网页端拟合形式 x = m·y + b。
-    /// 【未验证】假设网页端坐标为 720x1280 图像像素、y 为图像行（上 0 下 1280）：
-    /// 近端点 (nearX·720, 1280)、远端点 (farX·720, 0.45·1280=576) 两点定直线。
+    /// 【未验证】假设网页端坐标为横屏 1280x720 图像像素、y 为图像行（上 0 下 720）：
+    /// 近端点 (nearX·1280, 720)、远端点 (farX·1280, 0.45·720=324) 两点定直线。
     /// 若网页端实际图像高/原点不同，只需改这里的 imageW/imageH 两个常数。
     private static func lanePayload(_ line: LaneLine) -> [String: Any] {
-        let imageW = 720.0
-        let imageH = 1280.0
+        let imageW = 1280.0
+        let imageH = 720.0
         let nearY = imageH
         let farY = 0.45 * imageH
         let m = (line.nearX - line.farX) * imageW / (nearY - farY)
         let b = line.nearX * imageW - m * nearY
         return [
             "m": clamp(m, -3, 3),
-            "b": clamp(b, -400, 720),
+            "b": clamp(b, -1280, 2560),
             "conf": clamp(line.confidence, 0, 1)
         ]
     }
