@@ -23,8 +23,12 @@ targets:
         UILaunchScreen: {}
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
+        # 2.5 横屏锁定（单一方向 landscapeRight，与采集/预览连接的
+        # .landscapeRight 对应；反向横放会上下颠倒，见 README）
         UISupportedInterfaceOrientations:
-          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationLandscapeRight
         NSCameraUsageDescription: "需要使用后置摄像头进行实时路况识别和行车记录录制。"
         NSLocationWhenInUseUsageDescription: "需要定位来显示真实车速，并把车速和坐标写入行车记录水印。"
         NSPhotoLibraryAddUsageDescription: "需要把行车记录片段保存到你的相册。"
@@ -36,8 +40,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.srdashcam
         PRODUCT_NAME: SRDashcam
-        MARKETING_VERSION: "2.3"
-        CURRENT_PROJECT_VERSION: "5"
+        MARKETING_VERSION: "2.5"
+        CURRENT_PROJECT_VERSION: "6"
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1,2"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
